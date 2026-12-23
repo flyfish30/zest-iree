@@ -1,0 +1,14 @@
+*~
+*.swp
+
+*.o
+*.ll
+
+.zig-cache
+zig-out
+
+.DS_Store
+
+gen
+docs/plan
+docs/archive

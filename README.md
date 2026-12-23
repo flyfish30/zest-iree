@@ -1,0 +1,339 @@
+# IREE GEMM CLI 示例工程
+
+这是一个独立的 IREE CPU GEMM 示例工程，目标是走通以下完整链路：
+
+```text
+MLIR kernel
+   │
+   ▼
+iree-compile
+   │
+   ├── 编译阶段 MLIR dump
+   ├── HAL executable / LLVM IR / 中间产物 dump
+   ▼
+GEMM VMFB
+   │
+   ▼
+C++ CLI ── IREE Runtime C API
+   │
+   ├── 创建 CPU HAL device
+   ├── 加载 VMFB
+   ├── 创建 A / B / C_init BufferView
+   ├── 调用 module.gemm
+   └── 将 C 传回 Host 并校验
+```
+
+## 1. 工程内容
+
+```text
+iree_gemm_project/
+├── CMakeLists.txt
+├── LICENSE
+├── README.md
+├── kernels/
+│   ├── gemm_tiled_generic.mlir   # 主例子：手工分块 linalg.generic GEMM
+│   └── gemm_linalg_matmul.mlir   # 对照：单个 linalg.matmul
+├── scripts/
+│   ├── compile.sh                # MLIR -> VMFB + 编译过程 dump
+│   └── run_demo.sh               # 运行 C++ CLI
+└── src/
+    └── main.cpp                 # IREE Runtime C API 命令行应用
+```
+
+主 Kernel 计算：
+
+\[
+C_{M\times N}=A_{M\times K}B_{K\times N}+C_{init}
+\]
+
+矩阵均为 row-major `f32`。CLI 使用确定性输入数据，并以 Host 端朴素 GEMM 作为参考结果。
+
+## 2. 依赖与版本
+
+需要：
+
+- 本地 IREE 源码 checkout，目录中应有 `CMakeLists.txt` 和 `runtime/`。
+- 由该源码版本构建的 `iree-compile`。
+- CMake 3.26+、Ninja（推荐）和 C++17 编译器。
+
+**版本建议：** 用同一个 IREE 源码 checkout 构建本工程链接的 Runtime，并使用对应版本的 `iree-compile` 生成 VMFB。不要默认认为不同 commit 的 Compiler / Runtime 可以任意混用。
+
+本工程没有捆绑 IREE 源码或二进制。CMake 会在本工程的 `build/iree` 子构建目录中构建所需 Runtime 目标，不会重新构建 IREE Compiler。
+
+## 3. 构建 C++ CLI
+
+在工程根目录执行：
+
+```bash
+cmake -S . -B build -G Ninja \
+  -DIREE_SOURCE_DIR=/absolute/path/to/iree-source \
+  -DCMAKE_BUILD_TYPE=Release
+
+cmake --build build --target gemm_cli -j
+```
+
+例如：
+
+```bash
+cmake -S . -B build -G Ninja \
+  -DIREE_SOURCE_DIR="$HOME/src/iree" \
+  -DCMAKE_BUILD_TYPE=Release
+cmake --build build --target gemm_cli -j
+```
+
+这里的 `IREE_SOURCE_DIR` 是 **IREE 源码目录**，不是 `iree-build` 构建目录。编译器路径单独在下一步指定。
+
+CMake 仅启用本例需要的 Runtime 组件：
+
+- `local-task` CPU HAL driver（默认运行设备，支持任务线程池）
+- `local-sync` CPU HAL driver（可作单线程对照）
+- embedded ELF executable loader
+
+如果你只保留了已安装的 `iree-compile`，没有相应的 IREE 源码 checkout，那么当前 CMake 集成方式无法构建 Runtime；需要取得匹配版本的 IREE 源码，或者改为链接你自己安装并导出 CMake targets 的 Runtime 包。
+
+## 4. 编译 MLIR 为 VMFB
+
+假设编译器位于 `iree-build/tools/iree-compile`：
+
+```bash
+IREE_COMPILE=/absolute/path/to/iree-build/tools/iree-compile \
+  ./scripts/compile.sh
+```
+
+若 `iree-compile` 已经在 `PATH` 中，也可以直接执行：
+
+```bash
+./scripts/compile.sh
+```
+
+默认输入：
+
+```text
+kernels/gemm_tiled_generic.mlir
+```
+
+默认输出：
+
+```text
+build/gemm.vmfb
+```
+
+脚本会先检查本机 `iree-compile --help`，然后使用当前 IREE CLI 的 HAL 参数：
+
+```bash
+--iree-hal-target-device=local
+--iree-hal-local-target-device-backends=llvm-cpu
+--iree-llvmcpu-target-cpu=host
+--iree-opt-level=O2
+```
+
+旧版 CLI 若使用旧 HAL target 参数名，脚本会尝试回退到 `--iree-hal-target-backends=llvm-cpu`。具体参数仍以你的本机 `iree-compile --help` 为准。
+
+脚本还会在工具支持时生成两类 dump：
+
+```text
+build/phase-dump/       # 编译 pipeline 各阶段的 MLIR
+build/executable-dump/ # HAL executable source / LLVM IR / 中间文件 / binary
+```
+
+### 编译 Linalg 对照版本
+
+可以复用同一个脚本编译 `linalg.matmul` 版本：
+
+```bash
+MLIR_FILE="$PWD/kernels/gemm_linalg_matmul.mlir" \
+VMFB_FILE="$PWD/build/gemm_linalg_matmul.vmfb" \
+IREE_COMPILE=/path/to/iree-build/tools/iree-compile \
+  ./scripts/compile.sh
+```
+
+脚本的 CPU target 默认是 `host`，即面向编译机器生成代码，适合本机调试和性能分析，不应直接作为通用跨机器产物分发。交叉编译时应按目标设备设置匹配的 LLVM target triple / CPU features。
+
+## 5. 运行命令行 GEMM
+
+默认运行 `128 x 128 x 128`：
+
+```bash
+./scripts/run_demo.sh
+```
+
+指定矩阵尺寸和重复次数：
+
+```bash
+./scripts/run_demo.sh \
+  --m 256 --n 192 --k 320 \
+  --warmup 3 --repeats 20
+```
+
+打印结果矩阵左上角最多 `6 x 6`：
+
+```bash
+./scripts/run_demo.sh --m 4 --n 5 --k 3 --print
+```
+
+也可以直接调用程序：
+
+```bash
+./build/gemm_cli \
+  --vmfb build/gemm.vmfb \
+  --device local-task \
+  --m 128 --n 128 --k 128 \
+  --warmup 2 --repeats 10
+```
+
+CLI 参数：
+
+| 参数 | 默认值 | 说明 |
+|---|---:|---|
+| `--m` | 128 | A、C 的行数 |
+| `--n` | 128 | B、C 的列数 |
+| `--k` | 128 | A 的列数、B 的行数 |
+| `--warmup` | 2 | 预热次数 |
+| `--repeats` | 10 | 计时次数 |
+| `--vmfb` | `build/gemm.vmfb` | VMFB 文件路径 |
+| `--device` | `local-task` | Runtime HAL device URI；也可试 `local-sync` |
+| `--print` | 关闭 | 打印 C 矩阵左上角 |
+
+程序输出平均调用时间、粗略 GFLOP/s、最大绝对/相对误差和校验结果。`C_init` 初始化为零，因此演示的是普通 GEMM；MLIR 函数本身保留了 `C_init` 累加语义。
+
+计时包括 IREE Runtime 函数调用。为减少不必要的拷贝，只有最后一次调用把完整输出矩阵 D2H 传回 Host；所以这不是完整的端到端输入/输出传输 benchmark。做 Kernel 性能比较时，应固定输入形状、CPU target、优化选项、Runtime device、预热和重复次数，并将 Runtime 调用开销与纯 Kernel 耗时区分开。
+
+## 6. 检查 IREE Lowering 与生成代码
+
+### 6.1 查看编译阶段 MLIR
+
+```bash
+find build/phase-dump -type f | sort
+```
+
+不同 IREE 版本的阶段名称可能略有变化。常见文件名中会包含：
+
+```text
+input
+abi
+preprocessing
+global-optimization
+dispatch-creation
+flow
+stream
+executable-sources
+executable-configurations
+executable-targets
+hal
+vm
+```
+
+建议优先检查 `dispatch-creation`、`executable-sources`、`executable-targets` 对应的 MLIR，观察 GEMM 循环和 Tensor 运算如何被转换。
+
+### 6.2 查看 HAL executable dump
+
+```bash
+find build/executable-dump -type f | sort
+```
+
+也可以筛选 LLVM IR 和对象文件：
+
+```bash
+find build/executable-dump -type f \
+  \( -name '*.linked' -o -name '*.optimized' -o -name '*.ll' -o -name '*.o' \) \
+  -print
+```
+
+IREE 的 `--iree-hal-dump-executable-files-to` 是汇总型 dump 选项，会收集 executable 编译过程中的文件。对 LLVM CPU 后端，优先寻找 `.linked`、`.optimized` 等 LLVM IR 文件，以及可能输出的目标对象 / 可执行文件。
+
+### 6.3 反汇编
+
+如果 dump 中产生了本机目标文件，可以用 LLVM objdump：
+
+```bash
+llvm-objdump --disassemble --no-show-raw-insn path/to/dumped-object.o
+```
+
+macOS 可以使用 Xcode Command Line Tools 提供的 LLVM 工具，或 IREE / LLVM 构建目录中的 `llvm-objdump`。某些配置只 dump LLVM IR 或 embedded ELF，不保证单独输出 `.o`；若没有对象文件，先检查 `.linked` / `.optimized` LLVM IR 和 `executable-sources.mlir`。
+
+可先查看本机编译器是否支持相关选项：
+
+```bash
+/path/to/iree-compile --help | grep -E 'compile-to|dump-compilation|dump-executable'
+```
+
+IREE 的 `--compile-to=<phase>`、`--dump-compilation-phases-to` 等诊断选项可能随版本变化，具体以本机帮助信息为准。
+
+## 7. 手写分块 Kernel 的算法结构
+
+主文件 `kernels/gemm_tiled_generic.mlir` 使用三个 `scf.for` 循环进行 `32 x 32 x 32` 分块：
+
+```text
+for i in 0 .. M step 32
+  for j in 0 .. N step 32
+    for kk in 0 .. K step 32
+      A_tile = A[i:i+32, kk:kk+32]
+      B_tile = B[kk:kk+32, j:j+32]
+      C_tile = C[i:i+32, j:j+32]
+      C_tile = linalg.generic(A_tile, B_tile, C_tile)
+      C[i:i+32, j:j+32] = C_tile
+```
+
+`linalg.generic` 的迭代空间为 `(m, n, k)`：
+
+| 操作数 | Indexing map |
+|---|---|
+| A | `(m,n,k) -> (m,k)` |
+| B | `(m,n,k) -> (k,n)` |
+| C | `(m,n,k) -> (m,n)` |
+
+Iterator types 为 `parallel, parallel, reduction`。每次 K tile 计算后，把结果写回 C accumulator tile；下一次 K tile 从更新后的 C tile 继续累加。边界 tile 使用 `min(32, remaining)`，因此 M/N/K 不必是 32 的倍数。
+
+这是用于研究编译器 Lowering 的教学型 Kernel，不是最终高性能 GEMM：没有手工 packing、寄存器 blocking、目标微内核、预取或软件流水线；Tensor slice / insert 也可能带来额外变换与开销。它的重点是显式表达分块循环和 reduction，方便检查 IREE 是否能把它优化为紧凑的 CPU 循环及向量指令。
+
+## 8. 建议的对照实验
+
+分别编译并运行：
+
+1. `gemm_linalg_matmul.mlir`：一个高层 `linalg.matmul`，由 IREE 负责 matmul lowering。
+2. `gemm_tiled_generic.mlir`：显式 32x32x32 分块的 `linalg.generic`。
+
+两者保持相同的 Compiler、CPU target、优化等级、M/N/K、Runtime device 和计时参数，再比较：
+
+- `dispatch-creation` 阶段的 dispatch 数量与形态；
+- `executable-sources` 中的循环 / 向量 IR；
+- LLVM IR 是否出现向量类型、向量 load/store、FMA；
+- 反汇编中是否出现目标平台预期的 SIMD 指令；
+- 正确性、吞吐量以及非整 tile 尺寸下的表现。
+
+不要只根据源 MLIR 中使用了 `linalg.generic` 还是 `linalg.matmul` 就判断最终是否生成 SIMD；应以 LLVM IR、汇编和实测结果为准。
+
+## 9. 常见问题
+
+### 找不到 `iree-compile`
+
+```bash
+export PATH=/path/to/iree-build/tools:$PATH
+# 或显式指定：
+IREE_COMPILE=/path/to/iree-build/tools/iree-compile ./scripts/compile.sh
+```
+
+### Runtime 提示找不到 `local-task`
+
+检查 CMake 配置中是否启用了 `IREE_HAL_DRIVER_LOCAL_TASK`。本工程默认启用；也可在运行时传 `--device local-sync` 作单线程 CPU 对照。
+
+### VMFB 与 Runtime 版本不匹配
+
+使用同一个 IREE 源码 checkout 构建 Runtime，并使用对应的 `iree-compile` 生成 VMFB。
+
+### 某个编译参数不存在
+
+执行 `iree-compile --help`，然后按本机版本调整 `scripts/compile.sh`。IREE 的编译选项持续演进，帮助信息是最终依据。
+
+## 10. 官方参考
+
+- IREE Runtime CMake 示例：<https://github.com/iree-org/iree-template-runtime-cmake>
+- IREE Runtime C API：<https://iree.dev/reference/bindings/c-api/>
+- IREE CPU 部署与编译参数：<https://iree.dev/guides/deployment-configurations/cpu/>
+- IREE 编译阶段 / dump 调试：<https://iree.dev/developers/general/developer-tips/>
+- IREE LLVM 调试手册：<https://iree.dev/developers/debugging/llvm/>
+- IREE CPU Matmul / Microkernel walkthrough：<https://iree.dev/community/blog/2024-01-22-exploring-cpu-microkernels-on-a-matmul-example/>
+
+## License
+
+本示例工程代码采用 Apache License 2.0。IREE 本身仍遵循其项目许可证；本压缩包未包含 IREE 源码。
