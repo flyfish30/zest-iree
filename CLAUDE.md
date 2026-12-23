@@ -1,0 +1,34 @@
+# CLAUDE.md
+
+本仓库是独立的 IREE 命令行示例工程，用来编译 MLIR GEMM、用 Runtime C API 执行 VMFB，并校验正确性与粗略性能。
+
+## 依赖
+
+- 已安装到 `/usr/local` 的 IREE Runtime 开发文件（CMake package：`/usr/local/lib/cmake/IREE`）
+- `/usr/local/bin/iree-compile`
+- CMake 3.26+、Ninja、C++17
+
+本工程只链接已安装的 Runtime，不编译 IREE 源码。
+
+## 常用命令
+
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j10
+./scripts/compile.sh
+./scripts/run_demo.sh
+```
+
+## 关键文件
+
+- `src/main.cpp`：Runtime C API 客户端
+- `CMakeLists.txt`：通过 `find_package(IREERuntime)` 链接 `iree_runtime_runtime`
+- `kernels/`：待编译的 MLIR
+- `scripts/compile.sh`：MLIR -> VMFB
+- `scripts/run_demo.sh`：运行 `build/gemm_cli`
+
+## 约定
+
+- 代码注释使用英文；架构文档使用中文
+- Runtime API 以本机 `/usr/local/include/iree` 为准。创建设备时需要 `iree_hal_device_create_params_t` 和 proactor pool
+- 修改 Runtime 调用后，先编译 CLI，再用小尺寸 GEMM 做正确性校验

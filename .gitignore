@@ -9,6 +9,6 @@ zig-out
 
 .DS_Store
 
+build
 gen
-docs/plan
 docs/archive

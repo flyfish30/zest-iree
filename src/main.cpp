@@ -2,6 +2,8 @@
 // Minimal standalone C++ GEMM application using the IREE Runtime C API.
 // The Runtime C API is C ABI and is intentionally used from C++ here.
 
+#include <iree/async/util/proactor_pool.h>
+#include <iree/base/threading/numa.h>
 #include <iree/runtime/api.h>
 
 #include <algorithm>
@@ -293,14 +295,29 @@ iree_status_t Run(const Options& options) {
   iree_runtime_instance_t* instance = nullptr;
   iree_hal_device_t* device = nullptr;
   iree_runtime_session_t* session = nullptr;
+  iree_async_proactor_pool_t* proactor_pool = nullptr;
 
   iree_status_t status = iree_runtime_instance_create(
       &instance_options, iree_allocator_system(), &instance);
   if (iree_status_is_ok(status)) {
-    status = iree_hal_create_device(
-        iree_runtime_instance_driver_registry(instance),
-        iree_make_cstring_view(options.device.c_str()),
-        iree_runtime_instance_host_allocator(instance), &device);
+    iree_allocator_t host_allocator =
+        iree_runtime_instance_host_allocator(instance);
+    // Current IREE HAL requires a proactor pool on every device create path.
+    status = iree_async_proactor_pool_create(
+        iree_numa_node_count(), /*node_ids=*/nullptr,
+        iree_async_proactor_pool_options_default(), host_allocator,
+        &proactor_pool);
+    if (iree_status_is_ok(status)) {
+      iree_hal_device_create_params_t create_params =
+          iree_hal_device_create_params_default();
+      create_params.proactor_pool = proactor_pool;
+      status = iree_hal_create_device(
+          iree_runtime_instance_driver_registry(instance),
+          iree_make_cstring_view(options.device.c_str()), &create_params,
+          host_allocator, &device);
+    }
+    // The device retains the pool; drop the caller's reference.
+    iree_async_proactor_pool_release(proactor_pool);
   }
   if (iree_status_is_ok(status)) {
     iree_runtime_session_options_t session_options;

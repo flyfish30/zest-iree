@@ -52,13 +52,13 @@ C_{M\times N}=A_{M\times K}B_{K\times N}+C_{init}
 
 需要：
 
-- 本地 IREE 源码 checkout，目录中应有 `CMakeLists.txt` 和 `runtime/`。
+- 已构建/安装的 IREE Runtime 开发文件（C API 头文件、可链接 Runtime 库及其依赖）。仅有 `iree-compile` 编译器可执行文件不够，因为它不提供 C++ 应用所需的 Runtime C API 链接库。
 - 由该源码版本构建的 `iree-compile`。
 - CMake 3.26+、Ninja（推荐）和 C++17 编译器。
 
-**版本建议：** 用同一个 IREE 源码 checkout 构建本工程链接的 Runtime，并使用对应版本的 `iree-compile` 生成 VMFB。不要默认认为不同 commit 的 Compiler / Runtime 可以任意混用。
+**版本建议：** 尽量使用与生成 VMFB 的 `iree-compile` 相同版本/commit 的 IREE Runtime。不要默认认为不同 commit 的 Compiler / Runtime 可以任意混用。
 
-本工程没有捆绑 IREE 源码或二进制。CMake 会在本工程的 `build/iree` 子构建目录中构建所需 Runtime 目标，不会重新构建 IREE Compiler。
+本工程不构建 IREE，也不要求 IREE 源码目录。CMake 尝试查找已安装并导出的 Runtime CMake target；也可以通过 `IREE_RUNTIME_ROOT` 指定 Runtime 的头文件和库所在前缀。
 
 ## 3. 构建 C++ CLI
 
@@ -66,30 +66,26 @@ C_{M\times N}=A_{M\times K}B_{K\times N}+C_{init}
 
 ```bash
 cmake -S . -B build -G Ninja \
-  -DIREE_SOURCE_DIR=/absolute/path/to/iree-source \
   -DCMAKE_BUILD_TYPE=Release
 
 cmake --build build --target gemm_cli -j
 ```
 
-例如：
+如果安装前缀未自动发现，配置时显式指定 Runtime 开发包路径：
 
 ```bash
 cmake -S . -B build -G Ninja \
-  -DIREE_SOURCE_DIR="$HOME/src/iree" \
+  -DIREE_RUNTIME_ROOT=/absolute/path/to/iree-runtime-install \
   -DCMAKE_BUILD_TYPE=Release
 cmake --build build --target gemm_cli -j
 ```
 
-这里的 `IREE_SOURCE_DIR` 是 **IREE 源码目录**，不是 `iree-build` 构建目录。编译器路径单独在下一步指定。
+如果 Runtime 安装前缀没有被 CMake 自动发现，使用 `-DIREE_RUNTIME_ROOT=/absolute/path/to/iree-runtime-install` 指定它。若安装提供 CMake package config，可用 `-DIREE_RUNTIME_CMAKE_DIR=/path/to/cmake/package`。编译器路径单独在下一步指定。
 
-CMake 仅启用本例需要的 Runtime 组件：
+若使用 IREE 源码构建后的 Runtime 安装包，Runtime 需要包含本例所用的 `local-task`（或 `local-sync`）HAL driver。CMake 本身只链接已有 Runtime，不会配置或编译 Runtime 组件。
 
-- `local-task` CPU HAL driver（默认运行设备，支持任务线程池）
-- `local-sync` CPU HAL driver（可作单线程对照）
-- embedded ELF executable loader
-
-如果你只保留了已安装的 `iree-compile`，没有相应的 IREE 源码 checkout，那么当前 CMake 集成方式无法构建 Runtime；需要取得匹配版本的 IREE 源码，或者改为链接你自己安装并导出 CMake targets 的 Runtime 包。
+确保你安装的 Runtime 包含所需 HAL driver（默认使用 `local-task`；也可以运行时传入 `--device local-sync`）。
+如果你只安装了 `iree-compile`，没有 Runtime C API 的头文件和链接库，那么仍无法构建这个 C++ CLI。需要另外安装/构建 IREE Runtime 的开发文件。推荐使用 IREE 导出的 CMake target（可自动带上静态库的传递依赖）；直接指定单个静态库时，可能还需要额外链接 IREE 依赖库。
 
 ## 4. 编译 MLIR 为 VMFB
 
@@ -319,7 +315,7 @@ IREE_COMPILE=/path/to/iree-build/tools/iree-compile ./scripts/compile.sh
 
 ### VMFB 与 Runtime 版本不匹配
 
-使用同一个 IREE 源码 checkout 构建 Runtime，并使用对应的 `iree-compile` 生成 VMFB。
+尽量使用与生成 VMFB 的 `iree-compile` 同一版本/commit 的 Runtime 开发包。
 
 ### 某个编译参数不存在
 
