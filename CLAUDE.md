@@ -32,3 +32,5 @@ cmake --build build -j10
 - 代码注释使用英文；架构文档使用中文
 - Runtime API 以本机 `/usr/local/include/iree` 为准。创建设备时需要 `iree_hal_device_create_params_t` 和 proactor pool
 - 修改 Runtime 调用后，先编译 CLI，再用小尺寸 GEMM 做正确性校验
+- Benchmark 必须 warmup，多次采样，并且每次调用前恢复 `C_init`；报告 median GFLOP/s
+- 本机对照：macOS Accelerate `SGEMM`。M4 Pro 上 256^3 f32 优化 GEMM 大约是 10^3 GFLOP/s 量级，不是个位数

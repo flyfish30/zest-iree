@@ -93,5 +93,9 @@ endif()
 
 find_package(Threads REQUIRED)
 target_link_libraries(gemm_cli PRIVATE Threads::Threads)
+if(APPLE)
+  target_compile_definitions(gemm_cli PRIVATE ACCELERATE_NEW_LAPACK)
+  target_link_libraries(gemm_cli PRIVATE "-framework Accelerate")
+endif()
 
 install(TARGETS gemm_cli RUNTIME DESTINATION bin)

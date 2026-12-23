@@ -50,6 +50,6 @@ printf 'Compiler : %s\nMLIR     : %s\nOutput   : %s\n' \
   "${IREE_COMPILE_BIN}" "${MLIR_FILE}" "${VMFB_FILE}"
 "${IREE_COMPILE_BIN}" "${MLIR_FILE}" "${ARGS[@]}" -o "${VMFB_FILE}"
 
-echo "\nVMFB generated: ${VMFB_FILE}"
+echo "VMFB generated: ${VMFB_FILE}"
 echo "Compilation phase dumps: ${BUILD_DIR}/phase-dump"
 echo "Executable dumps       : ${BUILD_DIR}/executable-dump"

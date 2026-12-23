@@ -6,6 +6,10 @@
 #include <iree/base/threading/numa.h>
 #include <iree/runtime/api.h>
 
+#if defined(__APPLE__)
+#include <Accelerate/Accelerate.h>
+#endif
+
 #include <algorithm>
 #include <chrono>
 #include <cerrno>
@@ -16,7 +20,9 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <numeric>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -27,11 +33,20 @@ struct Options {
   iree_host_size_t m = 128;
   iree_host_size_t n = 128;
   iree_host_size_t k = 128;
-  iree_host_size_t warmup = 2;
-  iree_host_size_t repeats = 10;
+  iree_host_size_t warmup = 5;
+  iree_host_size_t repeats = 20;
   std::string vmfb = "build/gemm.vmfb";
   std::string device = "local-task";
   bool print_matrix = false;
+};
+
+struct BenchStats {
+  double min_ms = 0.0;
+  double median_ms = 0.0;
+  double mean_ms = 0.0;
+  double p90_ms = 0.0;
+  double max_ms = 0.0;
+  double stddev_ms = 0.0;
 };
 
 void PrintUsage(const char* argv0) {
@@ -40,12 +55,58 @@ void PrintUsage(const char* argv0) {
       << "  --m INT          M dimension (default: 128)\n"
       << "  --n INT          N dimension (default: 128)\n"
       << "  --k INT          K dimension (default: 128)\n"
-      << "  --warmup INT     Warm-up invocations (default: 2)\n"
-      << "  --repeats INT    Timed invocations (default: 10)\n"
+      << "  --warmup INT     Warm-up invocations (default: 5)\n"
+      << "  --repeats INT    Timed invocations (default: 20)\n"
       << "  --vmfb PATH      Compiled IREE module (default: build/gemm.vmfb)\n"
       << "  --device URI     HAL device URI (default: local-task)\n"
       << "  --print          Print up to a 6x6 corner of C\n"
       << "  --help           Show this help\n";
+}
+
+double GemmGflops(const Options& options, double time_ms) {
+  if (time_ms <= 0.0) return 0.0;
+  return (2.0 * static_cast<double>(options.m) * options.n * options.k) /
+         (time_ms * 1.0e6);
+}
+
+BenchStats ComputeStats(std::vector<double> samples) {
+  BenchStats stats;
+  if (samples.empty()) return stats;
+  std::sort(samples.begin(), samples.end());
+  stats.min_ms = samples.front();
+  stats.max_ms = samples.back();
+  stats.mean_ms =
+      std::accumulate(samples.begin(), samples.end(), 0.0) / samples.size();
+  const size_t mid = samples.size() / 2;
+  stats.median_ms = (samples.size() % 2 == 0)
+                        ? 0.5 * (samples[mid - 1] + samples[mid])
+                        : samples[mid];
+  const size_t p90_index = std::min(
+      samples.size() - 1,
+      static_cast<size_t>(std::ceil(0.90 * static_cast<double>(samples.size()))) -
+          1);
+  stats.p90_ms = samples[p90_index];
+  double variance = 0.0;
+  for (double sample : samples) {
+    const double delta = sample - stats.mean_ms;
+    variance += delta * delta;
+  }
+  stats.stddev_ms = std::sqrt(variance / static_cast<double>(samples.size()));
+  return stats;
+}
+
+void PrintStats(const char* label, const Options& options,
+                const BenchStats& stats) {
+  std::cout << label << '\n'
+            << "  time min     : " << std::fixed << std::setprecision(3)
+            << stats.min_ms << " ms\n"
+            << "  time median  : " << stats.median_ms << " ms\n"
+            << "  time mean    : " << stats.mean_ms << " ms\n"
+            << "  time p90     : " << stats.p90_ms << " ms\n"
+            << "  time max     : " << stats.max_ms << " ms\n"
+            << "  time stddev  : " << stats.stddev_ms << " ms\n"
+            << "  throughput   : " << GemmGflops(options, stats.median_ms)
+            << " GFLOP/s (from median)\n";
 }
 
 bool ParseSize(const std::string& text, iree_host_size_t* value) {
@@ -180,13 +241,12 @@ iree_status_t InvokeGemm(iree_runtime_session_t* session,
                          const std::vector<float>& b,
                          const std::vector<float>& c_init,
                          std::vector<float>* result,
-                         double* average_ms) {
+                         BenchStats* stats) {
   iree_hal_allocator_t* device_allocator =
       iree_runtime_session_device_allocator(session);
 
   iree_hal_buffer_view_t* a_view = nullptr;
   iree_hal_buffer_view_t* b_view = nullptr;
-  iree_hal_buffer_view_t* c_view = nullptr;
   iree_runtime_call_t call = {};
   bool call_initialized = false;
 
@@ -197,70 +257,104 @@ iree_status_t InvokeGemm(iree_runtime_session_t* session,
                                  options.n, b, &b_view);
   }
   if (iree_status_is_ok(status)) {
-    status = CreateF32MatrixView(device, device_allocator, options.m,
-                                 options.n, c_init, &c_view);
-  }
-  if (iree_status_is_ok(status)) {
     status = iree_runtime_call_initialize_by_name(
         session, iree_make_cstring_view("module.gemm"), &call);
     call_initialized = iree_status_is_ok(status);
   }
-  if (iree_status_is_ok(status)) {
-    status = iree_runtime_call_inputs_push_back_buffer_view(&call, a_view);
-  }
-  if (iree_status_is_ok(status)) {
-    status = iree_runtime_call_inputs_push_back_buffer_view(&call, b_view);
-  }
-  if (iree_status_is_ok(status)) {
-    status = iree_runtime_call_inputs_push_back_buffer_view(&call, c_view);
-  }
-
-  if (a_view) iree_hal_buffer_view_release(a_view);
-  if (b_view) iree_hal_buffer_view_release(b_view);
-  if (c_view) iree_hal_buffer_view_release(c_view);
 
   const iree_host_size_t total_iterations = options.warmup + options.repeats;
-  double elapsed_ms = 0.0;
+  std::vector<double> samples;
+  samples.reserve(options.repeats);
   const iree_device_size_t output_bytes =
       static_cast<iree_device_size_t>(options.m * options.n * sizeof(float));
 
   for (iree_host_size_t iteration = 0;
        iree_status_is_ok(status) && iteration < total_iterations;
        ++iteration) {
-    const auto start = Clock::now();
-    status = iree_runtime_call_invoke(&call, /*flags=*/0);
-    if (!iree_status_is_ok(status)) break;
+    // Recreate C_init every invocation. Some kernels, including linalg.matmul,
+    // may overwrite the accumulator input in place.
+    iree_hal_buffer_view_t* c_view = nullptr;
+    status = CreateF32MatrixView(device, device_allocator, options.m, options.n,
+                                 c_init, &c_view);
+    if (iree_status_is_ok(status)) {
+      iree_runtime_call_reset(&call);
+      status = iree_runtime_call_inputs_push_back_buffer_view(&call, a_view);
+    }
+    if (iree_status_is_ok(status)) {
+      status = iree_runtime_call_inputs_push_back_buffer_view(&call, b_view);
+    }
+    if (iree_status_is_ok(status)) {
+      status = iree_runtime_call_inputs_push_back_buffer_view(&call, c_view);
+    }
+
+    Clock::time_point start;
+    Clock::time_point finish;
+    if (iree_status_is_ok(status)) {
+      start = Clock::now();
+      status = iree_runtime_call_invoke(&call, /*flags=*/0);
+      finish = Clock::now();
+    }
 
     iree_hal_buffer_view_t* output_view = nullptr;
-    status = iree_runtime_call_outputs_pop_front_buffer_view(&call,
-                                                              &output_view);
     if (iree_status_is_ok(status)) {
-      if (iteration + 1 == total_iterations) {
-        result->resize(options.m * options.n);
-        status = iree_hal_device_transfer_d2h(
-            device, iree_hal_buffer_view_buffer(output_view), 0,
-            result->data(), output_bytes, IREE_HAL_TRANSFER_BUFFER_FLAG_DEFAULT,
-            iree_infinite_timeout());
-      } else {
-        // Still consume the result on each invocation. Transfer is skipped for
-        // warm-up and non-final iterations to keep timing overhead low.
-      }
+      status = iree_runtime_call_outputs_pop_front_buffer_view(&call,
+                                                                &output_view);
+    }
+    if (iree_status_is_ok(status) && iteration + 1 == total_iterations) {
+      result->resize(options.m * options.n);
+      status = iree_hal_device_transfer_d2h(
+          device, iree_hal_buffer_view_buffer(output_view), 0, result->data(),
+          output_bytes, IREE_HAL_TRANSFER_BUFFER_FLAG_DEFAULT,
+          iree_infinite_timeout());
     }
     if (output_view) iree_hal_buffer_view_release(output_view);
-    const auto finish = Clock::now();
+    if (c_view) iree_hal_buffer_view_release(c_view);
 
-    if (iteration >= options.warmup) {
-      elapsed_ms +=
-          std::chrono::duration<double, std::milli>(finish - start).count();
+    if (iree_status_is_ok(status) && iteration >= options.warmup) {
+      samples.push_back(
+          std::chrono::duration<double, std::milli>(finish - start).count());
     }
   }
 
+  if (a_view) iree_hal_buffer_view_release(a_view);
+  if (b_view) iree_hal_buffer_view_release(b_view);
   if (call_initialized) iree_runtime_call_deinitialize(&call);
   if (iree_status_is_ok(status)) {
-    *average_ms = elapsed_ms / static_cast<double>(options.repeats);
+    *stats = ComputeStats(std::move(samples));
   }
   return status;
 }
+
+#if defined(__APPLE__)
+BenchStats BenchmarkAccelerate(const Options& options, const std::vector<float>& a,
+                               const std::vector<float>& b,
+                               const std::vector<float>& c_init) {
+  std::vector<float> c = c_init;
+  const int m = static_cast<int>(options.m);
+  const int n = static_cast<int>(options.n);
+  const int k = static_cast<int>(options.k);
+  auto run_once = [&]() {
+    // beta=0 overwrites C, matching C_init = 0 for the IREE demo path.
+    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, m, n, k, 1.0f,
+                a.data(), k, b.data(), n, 0.0f, c.data(), n);
+  };
+  for (iree_host_size_t i = 0; i < options.warmup; ++i) {
+    c = c_init;
+    run_once();
+  }
+  std::vector<double> samples;
+  samples.reserve(options.repeats);
+  for (iree_host_size_t i = 0; i < options.repeats; ++i) {
+    c = c_init;
+    const auto start = Clock::now();
+    run_once();
+    const auto finish = Clock::now();
+    samples.push_back(
+        std::chrono::duration<double, std::milli>(finish - start).count());
+  }
+  return ComputeStats(std::move(samples));
+}
+#endif
 
 void PrintCorner(const std::vector<float>& matrix, iree_host_size_t rows,
                  iree_host_size_t cols) {
@@ -331,10 +425,10 @@ iree_status_t Run(const Options& options) {
         session, options.vmfb.c_str());
   }
 
-  double average_ms = 0.0;
+  BenchStats iree_stats;
   if (iree_status_is_ok(status)) {
     status = InvokeGemm(session, device, options, a, b, c_init, &actual,
-                        &average_ms);
+                        &iree_stats);
   }
 
   if (session) iree_runtime_session_release(session);
@@ -362,21 +456,19 @@ iree_status_t Run(const Options& options) {
     }
   }
 
-  const double gflops =
-      (2.0 * static_cast<double>(options.m) * options.n * options.k) /
-      (average_ms * 1.0e6);
-  std::cout << "IREE GEMM (f32)\n"
+  std::cout << "IREE GEMM benchmark (f32)\n"
             << "  device       : " << options.device << '\n'
             << "  vmfb         : " << options.vmfb << '\n'
             << "  shape        : M=" << options.m << ", N=" << options.n
             << ", K=" << options.k << '\n'
             << "  warmup       : " << options.warmup << '\n'
-            << "  repeats      : " << options.repeats << '\n'
-            << "  average      : " << std::fixed << std::setprecision(3)
-            << average_ms << " ms\n"
-            << "  throughput   : " << std::setprecision(3) << gflops
-            << " GFLOP/s\n"
-            << "  max abs err  : " << std::scientific << max_abs_error << '\n'
+            << "  repeats      : " << options.repeats << '\n';
+  PrintStats("IREE Runtime invoke", options, iree_stats);
+#if defined(__APPLE__)
+  const BenchStats accel_stats = BenchmarkAccelerate(options, a, b, c_init);
+  PrintStats("Host Accelerate SGEMM", options, accel_stats);
+#endif
+  std::cout << "  max abs err  : " << std::scientific << max_abs_error << '\n'
             << "  max rel err  : " << std::scientific << max_rel_error << '\n'
             << "  validation   : " << (passed ? "PASS" : "FAIL") << '\n';
 

@@ -174,7 +174,7 @@ IREE_COMPILE=/path/to/iree-build/tools/iree-compile \
   --vmfb build/gemm.vmfb \
   --device local-task \
   --m 128 --n 128 --k 128 \
-  --warmup 2 --repeats 10
+  --warmup 5 --repeats 20
 ```
 
 CLI 参数：
@@ -184,15 +184,15 @@ CLI 参数：
 | `--m` | 128 | A、C 的行数 |
 | `--n` | 128 | B、C 的列数 |
 | `--k` | 128 | A 的列数、B 的行数 |
-| `--warmup` | 2 | 预热次数 |
-| `--repeats` | 10 | 计时次数 |
+| `--warmup` | 5 | 预热次数 |
+| `--repeats` | 20 | 计时次数 |
 | `--vmfb` | `build/gemm.vmfb` | VMFB 文件路径 |
 | `--device` | `local-task` | Runtime HAL device URI；也可试 `local-sync` |
 | `--print` | 关闭 | 打印 C 矩阵左上角 |
 
-程序输出平均调用时间、粗略 GFLOP/s、最大绝对/相对误差和校验结果。`C_init` 初始化为零，因此演示的是普通 GEMM；MLIR 函数本身保留了 `C_init` 累加语义。
+程序会先做 warmup，再对多次 Runtime invoke 采样，输出 min / median / mean / p90 / max / stddev，并用 median 计算 GFLOP/s。每次调用前都会重新上传 `C_init`，避免原地累加 kernel 把多次 benchmark 叠在一起。`C_init` 初始化为零，因此演示的是普通 GEMM；MLIR 函数本身保留了 `C_init` 累加语义。
 
-计时包括 IREE Runtime 函数调用。为减少不必要的拷贝，只有最后一次调用把完整输出矩阵 D2H 传回 Host；所以这不是完整的端到端输入/输出传输 benchmark。做 Kernel 性能比较时，应固定输入形状、CPU target、优化选项、Runtime device、预热和重复次数，并将 Runtime 调用开销与纯 Kernel 耗时区分开。
+计时只覆盖 `iree_runtime_call_invoke`。输入上传、`C_init` 重建和最终 D2H 校验不计入 kernel 时间。macOS 上还会用同样的 warmup / repeats 跑一遍 Host Accelerate `SGEMM`，便于对照本机优化库的量级。做 Kernel 性能比较时，应固定输入形状、CPU target、优化选项、Runtime device、预热和重复次数。
 
 ## 6. 检查 IREE Lowering 与生成代码
 
