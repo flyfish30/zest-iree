@@ -55,6 +55,62 @@ endif()
 
 add_executable(gemm_cli src/main.cpp)
 
+# Host-native Zest objects let --device native call the SME2 kernels without
+# the IREE VM/HAL invoke path.
+if(APPLE)
+  set(ZEST_ROOT "$ENV{HOME}/myproject/Zig/zig-sme-dsl" CACHE PATH
+      "Zest / zig-sme-dsl source root")
+  set(ZESTC "${ZEST_ROOT}/zig-out/bin/zestc" CACHE FILEPATH "zestc compiler")
+  if(EXISTS "${ZESTC}")
+    set(ZEST_HOST_DIR "${CMAKE_BINARY_DIR}/zest_host")
+    file(MAKE_DIRECTORY "${ZEST_HOST_DIR}")
+    set(ZEST_HOST_PACK_O "${ZEST_HOST_DIR}/pack_sme_f32.o")
+    set(ZEST_HOST_GEMM_O "${ZEST_HOST_DIR}/gemm_sme_packed_f32.o")
+    set(ZEST_HOST_SHIM_O "${ZEST_HOST_DIR}/iree_zest_shim.o")
+    set(ZEST_HOST_ABI_O "${ZEST_HOST_DIR}/sme_abi.o")
+    add_custom_command(
+      OUTPUT "${ZEST_HOST_PACK_O}"
+      COMMAND "${ZESTC}" compile --mode=ezig
+              --target aarch64-macos --cpu apple-m4 --features +sme2,+reserve-x18
+              --lib-dir "${ZEST_ROOT}/lib" -O3 --no-emit-api
+              -o "${ZEST_HOST_PACK_O}"
+              "${CMAKE_SOURCE_DIR}/kernels/zest/pack_sme_f32.zig"
+      DEPENDS "${CMAKE_SOURCE_DIR}/kernels/zest/pack_sme_f32.zig" "${ZESTC}"
+      VERBATIM)
+    add_custom_command(
+      OUTPUT "${ZEST_HOST_GEMM_O}"
+      COMMAND "${ZESTC}" compile --mode=ezig
+              --target aarch64-macos --cpu apple-m4 --features +sme2,+reserve-x18
+              --lib-dir "${ZEST_ROOT}/lib" -O3 --no-emit-api
+              -o "${ZEST_HOST_GEMM_O}"
+              "${CMAKE_SOURCE_DIR}/kernels/zest/gemm_sme_packed_f32.zig"
+      DEPENDS "${CMAKE_SOURCE_DIR}/kernels/zest/gemm_sme_packed_f32.zig" "${ZESTC}"
+      VERBATIM)
+    add_custom_command(
+      OUTPUT "${ZEST_HOST_SHIM_O}"
+      COMMAND /usr/bin/clang -O3 -mcpu=apple-m4 -ffixed-x18
+              -c "${CMAKE_SOURCE_DIR}/kernels/zest/iree_zest_shim.c"
+              -o "${ZEST_HOST_SHIM_O}"
+      DEPENDS "${CMAKE_SOURCE_DIR}/kernels/zest/iree_zest_shim.c"
+      VERBATIM)
+    add_custom_command(
+      OUTPUT "${ZEST_HOST_ABI_O}"
+      COMMAND /usr/bin/clang -c "${ZEST_ROOT}/src/runtime/aarch64/sme_abi.S"
+              -o "${ZEST_HOST_ABI_O}"
+      DEPENDS "${ZEST_ROOT}/src/runtime/aarch64/sme_abi.S"
+      VERBATIM)
+    target_sources(gemm_cli PRIVATE
+      "${ZEST_HOST_PACK_O}"
+      "${ZEST_HOST_GEMM_O}"
+      "${ZEST_HOST_SHIM_O}"
+      "${ZEST_HOST_ABI_O}")
+    target_compile_definitions(gemm_cli PRIVATE GEMM_CLI_HAS_NATIVE_ZEST=1)
+    message(STATUS "Native Zest host kernels enabled via ${ZESTC}")
+  else()
+    message(WARNING "zestc not found at ${ZESTC}; --device native disabled")
+  endif()
+endif()
+
 if(IREE_RUNTIME_TARGET)
   message(STATUS "Using IREE Runtime CMake target: ${IREE_RUNTIME_TARGET}")
   target_link_libraries(gemm_cli PRIVATE ${IREE_RUNTIME_TARGET})

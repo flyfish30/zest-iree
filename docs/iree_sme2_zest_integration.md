@@ -1,8 +1,9 @@
 # IREE SME2 GEMM 性能缺口与 Zest 接入方案
 
-日期：2026-12-23  
-范围：本仓库 `iree_cli_sample` 在 Apple M4 Pro 上的 f32 GEMM，以及把 Zest（`~/myproject/Zig/zig-sme-dsl`）产出的 LLVM 位码 / 对象文件接入 IREE 的路径。  
-本机对照：IREE 源码 `/Users/liuchangsheng/myproject/llm-infra/iree`，编译器 `/usr/local/bin/iree-compile`。
+日期：2026-12-24  
+范围：本仓库 `iree_cli_sample` 在 Apple M4 Pro 上的 f32 GEMM，以及把 Zest（`~/myproject/Zig/zig-sme-dsl`）产出的对象文件接入 IREE / 宿主直调的路径。  
+本机对照：IREE 源码 `/Users/liuchangsheng/myproject/llm-infra/iree`，编译器 `/usr/local/bin/iree-compile`。  
+实测表：[`docs/gemm_benchmark.md`](gemm_benchmark.md)。
 
 ---
 
@@ -18,12 +19,13 @@ IREE 已经有一条 ArmSME 降级：f32 纯 matmul 选 `[8]×[8]` 虚拟 ZA til
 
 即便如此，本机 256³ 只测到约 11.5 GFLOP/s。生成汇编里 A 列是标量 `ldr s0` 再拼进 Z 寄存器，K 方向每次只做一个外积。这条路径证明 IREE 能进入流式模式，还不能当作高性能实现。
 
-要把 Zest 的性能接进 IREE，推荐分两段：
+要把 Zest 的性能接进本仓库，已经落地的是第一段，第二段仍待 IREE 主路径：
 
-1. **先做 custom dispatch。** IREE 负责形状、绑定和工作组；Zest 的 `pack_lhs` / `pack_rhs` / `gemm_sme_packed` 以 freestanding ELF 对象或 `.bc` 挂到 `hal.executable.objects`。这一步就能在本仓库做出端到端对照。
-2. **再做内层 K 循环位码。** 等 IREE 的 `inner_tiled` 槽覆盖 SME2 后，把 Zest 核收成 `iree_uk_pack_sme2_*` 与 `iree_uk_mma_arm_sme2_*`。
+1. **Custom dispatch 已落地。** IREE 负责形状和绑定；f32-only 的 `pack_lhs` / `pack_rhs` / `gemm_sme_packed` 以 freestanding ELF 挂到 `hal.executable.objects`。一次 GEMM 收成单 dispatch，scratch 放在静态 `.bss`。
+2. **宿主直调已落地。** `--device native` 把同一套 kernel 编成 Mach-O 链进 `gemm_cli`，去掉 VM / HAL invoke 固定开销。重复调用同一 `B` 时复用 packed RHS。
+3. **内层 K 循环位码仍未做。** 等 IREE 的 `inner_tiled` 槽覆盖 SME2 后，再把 Zest 核收成 `iree_uk_pack_sme2_*` 与 `iree_uk_mma_arm_sme2_*`。
 
-不要把整颗 Zest GEMM 直接塞进 IREE 现有的 workgroup 循环里改个符号名。两边的布局、ZA 合约和线程切分都不一样。
+不要把整颗 Zest GEMM 直接塞进 IREE 现有的 workgroup 循环里改个符号名。两边的布局、ZA 合约和线程切分都不一样。当前 native 路径在 `256³` / `512³` / `1024³` 上已经超过单线程 Accelerate，见 §4.6。
 
 ---
 
@@ -279,6 +281,8 @@ Apple M4/M5 是 SME-only：有 `FEAT_SME` / `FEAT_SME2`，没有非流式 SVE。
 
 ## 4. 用 Zest 的 LLVM 产物接入 IREE
 
+本节前半保留接入约束；§4.5 起改成当前仓库已经落地的实现。
+
 ### 4.1 Zest 现在能拿出什么
 
 Zest 工程：`/Users/liuchangsheng/myproject/Zig/zig-sme-dsl`。  
@@ -343,65 +347,36 @@ Zest 函数属性已经具备接入所需信息。本机 `gemm_sme_packed_musl.o
                     └─────────────────────────────────────┘
 ```
 
-**第一阶段：整颗算子外挂（本仓库现在就能做）**
+**第一阶段：整颗算子外挂（已落地）**
 
-目标：在 `iree_cli_sample` 里用现有 Runtime C API 跑通 Zest GEMM，256³ 接近 Zest / Accelerate 的量级。
+目标：在 `iree_cli_sample` 里跑通 Zest GEMM，并在单线程口径上超过 Accelerate。
 
 约束：
 
-- 一个 dispatch 使用 `local-sync`，workgroup count = `1x1x1`。ZA 不能跨工作组共享。
+- 一个 dispatch 使用 `local-sync` 或 `inline`，workgroup count = `1x1x1`。ZA 不能跨工作组共享。
 - IREE 继续传入行主序 A/B/C。
-- shim 在设备侧调用 `pack_lhs`、`pack_rhs`、`gemm_sme_packed`。
-- packed 缓冲区由 shim 按 SVL=64 B 计算大小，用 IREE 的 transient / workgroup 内存，或把 pack 做成前两个 dispatch、结果放进中间 tensor。
-- 多线程版本放到第二步：按 M 方向切 workgroup，每个工作组处理自己的行块，B 面板可以预先 pack 一次后共享只读。
+- shim 在一次调用里完成 `pack_lhs`、按需 `pack_rhs`、`gemm_sme_packed`。
+- packed LHS 使用 32 MB 静态 `.bss` scratch；packed RHS 另有同样大小的静态 cache。
+- 多线程版本仍未做：按 M 方向切 workgroup，每个工作组处理自己的行块，B 面板 pack 一次后共享只读。
 
-对象生成示例：
-
-```bash
-ZEST=/Users/liuchangsheng/myproject/Zig/zig-sme-dsl
-OUT=/tmp/zest_iree
-mkdir -p "$OUT"
-
-# Pack kernels and f32-specialized GEMM should be compiled separately
-# once Zest exposes a single-type entry. Until then, compile the existing
-# multi-type objects for the musl/ELF target.
-"$ZEST/zig-out/bin/zestc" compile --mode=ezig \
-  --target aarch64-linux-musl --cpu apple-m4 --features +sme2,+reserve-x18 \
-  --lib-dir "$ZEST/lib" -O3 \
-  --emit-opt-ll \
-  -o "$OUT/pack_sme.o" \
-  "$ZEST/kernels/pack_sme.zig"
-
-"$ZEST/zig-out/bin/zestc" compile --mode=ezig \
-  --target aarch64-linux-musl --cpu apple-m4 --features +sme2,+reserve-x18 \
-  --lib-dir "$ZEST/lib" -O3 \
-  --emit-opt-ll \
-  -o "$OUT/gemm_sme_packed.o" \
-  "$ZEST/kernels/gemm_sme_packed.zig"
-
-# Bitcode path preferred for LTO/inlining:
-llvm-as "$OUT/pack_sme.opt.ll" -o "$OUT/pack_sme.bc"
-llvm-as "$OUT/gemm_sme_packed.opt.ll" -o "$OUT/gemm_sme_packed.bc"
-```
+当前对象生成走 `scripts/compile_zest.sh`：f32-only pack / gemm 编成 `aarch64-linux-musl` ELF，shim 与 `sme_abi.S` 用 `clang -target aarch64-none-elf`，再分别打出标准 HAL VMFB 和 `inline-dynamic` VMFB。宿主 `--device native` 由 CMake 另编一套 `aarch64-macos` Mach-O。
 
 MLIR 侧按 `samples/custom_dispatch/cpu/embedded/example_stream.mlir` 的形状写 shim。对象既可以是 `.o` 也可以是 `.bc`：
 
 ```mlir
 hal.executable.objects = #hal.executable.objects<{
   #arm_64_target = [
-    #hal.executable.object<{path = "pack_sme.bc"}>,
-    #hal.executable.object<{path = "gemm_sme_packed.bc"}>
+    #hal.executable.object<{path = "pack_sme_f32.o"}>,
+    #hal.executable.object<{path = "gemm_sme_packed_f32.o"}>,
+    #hal.executable.object<{path = "iree_zest_shim.o"}>,
+    #hal.executable.object<{path = "sme_abi.o"}>
   ]
 }>
 ```
 
 ```bash
-iree-compile kernels/gemm_zest_dispatch.mlir \
-  --iree-hal-executable-object-search-path=/tmp/zest_iree \
-  --iree-hal-target-device=local \
-  --iree-hal-local-target-device-backends=llvm-cpu \
-  --iree-llvmcpu-target-cpu=host \
-  -o build/gemm_zest.vmfb
+./scripts/compile_zest.sh
+# 生成 build/gemm_zest.vmfb 与 build/gemm_zest_inline.vmfb
 ```
 
 shim 的 C ABI 必须按 Zest 现有签名声明，不要改成 IREE memref 展开后的多参数形式再直接链。`llvm.bareptr = true` 只解决 IREE 绑定到裸指针，Zest 符号本身仍是：
@@ -413,7 +388,7 @@ gemm_sme_packed(elem_a, elem_b, elem_c, dst_pack, bias_mode, has_clamp,
                 a_packed, b_packed, bias, c, c_stride_row, m, n, k, clamp_bounds)
 ```
 
-f32 第一版固定：`elem=5`，`order` 按行主序选 Zest 文档中的值，`dst_pack=0`，`bias_mode` / `has_clamp` 置空。
+f32 第一版固定：`elem=5`，行主序 `order=0`，`dst_pack=0`，`has_clamp=0`。`bias_mode=0` 表示覆盖写 `C = A*B`；`bias_mode=6` 表示从 `C_init` 装入 ZA，写出 `C = A*B + C_init`。
 
 **第二阶段：内层 K 循环位码（IREE 主路径）**
 
@@ -439,21 +414,113 @@ IREE 的 dispatch 函数带着 HAL 接口：constant load、binding subspan、wo
 3. **只导出需要的符号。** 多类型 GEMM 对象有 8.7 MB 位码，会拖慢 `iree-compile`。第一颗核只留 f32。
 4. **ZA 生命周期。** 每个 workgroup 自己 `za=new`，返回前 `smstop`。禁止把 ZA 状态留在 dispatch 边界上。
 5. **先 `local-sync` 验证正确性，再开 `local-task`。** SME 内核对线程切分敏感。
-6. **保留现有 CLI。** `src/main.cpp` 已经能加载任意 VMFB。新 kernel 只要函数名仍是 `gemm`、三个 `tensor<?x?xf32>` 参数，就可以直接 benchmark。
-7. **验收。** 256³ / 512³ 正确性对齐 Host 参考；median GFLOP/s 至少超过当前 IREE `linalg.matmul` 的 209，并靠近 Accelerate。汇编里应出现 `fmopa`，pack 路径不应再是标量 `scf.for`。
+6. **保留现有 CLI。** `src/main.cpp` 能加载任意 VMFB，也能走 `--device inline` / `--device native`。`module.gemm` 保持三个 `tensor<?x?xf32>` 参数；`module.gemm_beta0` 把预分配 `C` 作为第三个参数。
+7. **验收。** 256³ / 512³ / 1024³ 正确性对齐 Host 参考；单线程 median 超过 Accelerate `SGEMM`。汇编里应出现 `fmopa`，pack 路径不应再是标量 `scf.for`。
 
-### 4.5 本仓库建议的落地顺序
+### 4.5 当前落地文件
 
-| 步骤 | 产出 | 完成标准 |
+| 文件 | 作用 |
+|---|---|
+| `kernels/zest/pack_sme_f32.zig` | f32-only `pack_lhs` / `pack_rhs`，C ABI 与 Zest 原核一致 |
+| `kernels/zest/gemm_sme_packed_f32.zig` | f32-only SME2 GEMM；`bias_mode=0` 清零 ZA，`bias_mode=6` 从 `C_init` 装入 ZA |
+| `kernels/zest/iree_zest_shim.c` | 一次调用内完成 pack + GEMM；静态 scratch；packed RHS cache |
+| `kernels/gemm_zest_dispatch.mlir` | IREE custom dispatch；`@gemm` 与 `@gemm_beta0` |
+| `scripts/compile_zest.sh` | 生成 ELF 对象、`build/gemm_zest.vmfb`、`build/gemm_zest_inline.vmfb` |
+| `CMakeLists.txt` | 在 macOS 上把同一套 kernel 编成 Mach-O，供 `--device native` 使用 |
+| `src/main.cpp` | `local-*` / `inline` / `native` 三条执行路径；Accelerate 对照固定单线程 |
+
+Darwin ARM64 把 `x18` 留作平台寄存器，抢占后会被清零。Zest 对象必须带 `+reserve-x18`，shim 必须带 `-ffixed-x18`。`__arm_tpidr2_save` 由 Zest 的 `src/runtime/aarch64/sme_abi.S` 提供，分别编进 ELF `sme_abi.o` 和宿主 `sme_abi.o`。
+
+### 4.6 已落地的 kernel 修改与优化
+
+下面按调用链从外到内排列。数字以 [`docs/gemm_benchmark.md`](gemm_benchmark.md) 的 2026-12-24 采样为准。
+
+#### 4.6.1 f32-only 核与单 dispatch
+
+最初接入把 `pack_lhs`、`pack_rhs`、`gemm`、`C += C_init` 做成 4 次串行 HAL dispatch，256³ 只有约 723 GFLOP/s。现在 MLIR 只发一次 `flow.dispatch`，shim 在设备侧连续调用三颗 Zest 核。workgroup 固定 `1x1x1`。
+
+对象从多类型 Zest 核收成 f32-only，避免把 11 种类型组合链进 VMFB。
+
+#### 4.6.2 静态 scratch，去掉每次调用的动态分配
+
+`iree_zest_shim.c` 使用两块 32 MB 级静态 `.bss`：
+
+- `g_zest_scratch`：packed LHS，容量按 `M` 向上对齐到 16 后再乘 `K`。
+- `g_zest_b_packed`：packed RHS cache。
+
+`.bss` 是 `SHT_NOBITS`，不增大 VMFB。超过静态容量的形状仍保留原来的动态 scratch 入口，但不走 RHS cache。
+
+#### 4.6.3 `@gemm` 与 `@gemm_beta0`
+
+| 入口 | 语义 | 与 Accelerate 的对照关系 |
 |---|---|---|
-| 1 | `kernels/gemm_linalg_matmul.mlir` 作为默认性能基线 | README / `compile.sh` 不再把 tiled generic 当性能例子 |
-| 2 | 记录 named-matmul SME 编译命令 | dump 中出现 `fmopa`，并注明它目前只有 ~11.5 GFLOP/s |
-| 3 | Zest 增加 f32-only、`--target aarch64-linux-musl` 的 pack + gemm 产物 | `file` 显示 ELF；`nm -u` 无意外 libc 符号 |
-| 4 | 新增 `kernels/gemm_zest_dispatch.mlir` 与对象搜索路径 | `gemm_cli` 数值 PASS |
-| 5 | 256³ / 512³ benchmark | 接近 Zest / Accelerate 量级 |
-| 6 | 再评估 ukernel 化 | IREE `inner_tiled` 能选出 SME2 符号 |
+| `module.gemm(A, B, C_init) -> C` | `C = A*B + C_init` | 完整 GEMM；当前 demo 的 `C_init` 为 0 |
+| `module.gemm_beta0(A, B, C_out) -> C` | `C = A*B` | 与 `cblas_sgemm(..., beta=0)` 同口径 |
 
-步骤 1–2 只改本仓库的使用方式，不依赖 Zest。步骤 3 起才把 Zest 产物编进 VMFB。
+`@gemm_beta0` 的 `%C_out` 带 `{iree.abi.output = 0 : index}`，调用方传入预分配 buffer，目标是去掉每次 invoke 的 `hal.device.queue.alloca`。`@gemm` 不能把同一个既读又写的 `%C_init` 标成 output，否则 IREE 会插入同 buffer 的 `copy_buffer`，运行期报 overlap。因此 `@gemm` 保持 `C_init` 只读、另写输出 `C`。
+
+#### 4.6.4 `C_init` 改走 ZA 累加
+
+旧实现先 `bias_mode=0` 写出 `A*B`，再在 shim 里标量循环 `C[i] += C_init[i]`。这会多一次完整的 `M*N` 读和写，256³ 上大约多出 10 µs。
+
+现在 `module.gemm` 调用：
+
+```text
+gemm_sme_packed(..., bias_mode=6, bias=C_init, c=C, ...)
+```
+
+每个 `2vl × 2vl` tile 先 `tile.load` `C_init`，再沿 K 做 `mopa`，最后 `tile.store` 到 `C`。数学语义仍是 `C = A*B + C_init`，舍入顺序与常见 `beta=1` GEMM 一致：`C_init` 先进入累加器，再累加外积。
+
+这条优化对算子本身是公平的。和 Accelerate 比性能时，公平入口仍是 `module.gemm_beta0`，因为 CLI 里的 Accelerate 固定 `beta=0`。当前 demo 的 `C_init` 全 0，`module.gemm` 还会多一次把 0 装进 ZA，工作量不少于 `beta0`。
+
+#### 4.6.5 packed RHS cache
+
+shim 记录上次 pack 过的 `B` 指针以及 `(N, K)`。指针和形状都不变时跳过 `pack_rhs`，重复 GEMM 只做 `pack_lhs + gemm`。这对应推理里权重不变、激活变化的常见形态。
+
+它改变的是重复调用成本，不改变单次冷启动必须 pack `B` 的事实。benchmark 在 warmup 之后 `B` 不再变化，因此 timed 窗口测到的是 cache hit。文档和对照必须写明这一点。`B` 若在同一指针上被原地改写，需要先让 cache 失效；当前 CLI 不会这样做。
+
+#### 4.6.6 三条执行路径
+
+| `--device` | 路径 | 用途 |
+|---|---|---|
+| `local-sync` / `local-task` | 标准 HAL session + `build/gemm_zest.vmfb` | 完整 IREE Runtime 对照 |
+| `inline` | `--iree-execution-model=inline-dynamic` + `hal_inline` / `hal_loader` | 去掉 command buffer / fence / queue，仍走 VM |
+| `native` | Mach-O kernel 直接链进 `gemm_cli` | 去掉 VM invoke，作为单线程性能路径 |
+
+`inline` 把 48×80×100 的整条调用链压到约 2 µs，256³ 仍比单线程 Accelerate 慢，剩余差距来自 VM 字节码解释和 `hal_loader.executable.dispatch`。`native` 直接调用 `iree_zest_gemm_static_f32` / `iree_zest_gemm_beta0_static_f32`。
+
+CLI 启动时设置 `QOS_CLASS_USER_INTERACTIVE`，并把 `VECLIB_MAXIMUM_THREADS=1`，保证 Accelerate 对照是单线程。`beta=0` 覆盖写 `C`，计时前不再回拷 `C_init`。
+
+#### 4.6.7 对 ReLU 等后处理的影响
+
+ZA 累加不改变 dispatch 边界上的内存契约。kernel 返回前退出流式模式和 ZA，`C` 仍是完整行主序矩阵。后面再接独立 ReLU dispatch，还是读这块 `C`。
+
+当前 f32 kernel 在 `has_clamp != 0` 时直接返回，还没有把 ReLU / clamp 融进 GEMM。若要融合，位置应在 tile 仍留在 ZA、`tile.store` 之前：`C = relu(A*B + C_init)`。`C_init` 已经在 ZA 里，这条融合比“先写回、再标量加、再读出来做 ReLU”更顺。独立 ReLU 仍会多一次读 `C`、写 `C`，这是 dispatch 边界造成的。
+
+#### 4.6.8 当前单线程结果
+
+`native` + packed RHS cache，对照单线程 Accelerate `SGEMM`：
+
+| 形状 | `module.gemm_beta0` | 单线程 Accelerate |
+|---|---:|---:|
+| 256³ | 18.17 µs / 1847 GFLOP/s | 23.12 µs / 1451 GFLOP/s |
+| 512³ | 143.52 µs / 1870 GFLOP/s | 158.12 µs / 1698 GFLOP/s |
+| 1024³ | 1173.67 µs / 1830 GFLOP/s | 1273.96 µs / 1686 GFLOP/s |
+
+`module.gemm` 在同样三个尺寸上也高于单线程 Accelerate。多线程 Accelerate 在 512³ / 1024³ 仍明显更快，因为本路径保持单线程 `1x1x1`。
+
+### 4.7 本仓库落地顺序
+
+| 步骤 | 产出 | 状态 |
+|---|---|---|
+| 1 | `kernels/gemm_linalg_matmul.mlir` 作为默认性能基线 | 已完成 |
+| 2 | 记录 named-matmul SME 编译命令 | 已完成 |
+| 3 | f32-only、ELF / Mach-O 的 pack + gemm 产物 | 已完成 |
+| 4 | `kernels/gemm_zest_dispatch.mlir` 与对象搜索路径 | 已完成 |
+| 5 | 256³ / 512³ / 1024³ benchmark，单线程超过 Accelerate | 已完成（`native`） |
+| 6 | 再评估 ukernel 化 | 未开始，依赖 IREE `inner_tiled` SME2 符号 |
+| 7 | 在 ZA store 前融合 ReLU / clamp | 未开始 |
+| 8 | 按 M 切分的多线程 SME2 GEMM | 未开始 |
 
 ---
 

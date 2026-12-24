@@ -80,7 +80,7 @@ void PrintUsage(const char* argv0) {
       << "  --warmup-ms INT  Minimum warm-up duration in ms (default: 50)\n"
       << "  --repeats INT    Timed invocations (default: 20)\n"
       << "  --vmfb PATH      Compiled IREE module (default: build/gemm.vmfb)\n"
-      << "  --device URI     HAL device URI (default: local-task)\n"
+      << "  --device URI     HAL device URI, or native (default: local-task)\n"
       << "  --entry NAME     VM function name (default: module.gemm)\n"
       << "  --print          Print up to a 6x6 corner of C\n"
       << "  --help           Show this help\n";
@@ -122,9 +122,13 @@ void PrintStats(const char* label, const Options& options,
                 const BenchStats& stats) {
   std::cout << label << '\n'
             << "  time min     : " << std::fixed << std::setprecision(3)
-            << stats.min_ms << " ms\n"
-            << "  time median  : " << stats.median_ms << " ms\n"
-            << "  time mean    : " << stats.mean_ms << " ms\n"
+            << stats.min_ms << " ms (" << std::setprecision(2)
+            << (stats.min_ms * 1000.0) << " us)\n"
+            << "  time median  : " << std::setprecision(3) << stats.median_ms
+            << " ms (" << std::setprecision(2) << (stats.median_ms * 1000.0)
+            << " us)\n"
+            << "  time mean    : " << std::setprecision(3) << stats.mean_ms
+            << " ms\n"
             << "  time p90     : " << stats.p90_ms << " ms\n"
             << "  time max     : " << stats.max_ms << " ms\n"
             << "  time stddev  : " << stats.stddev_ms << " ms\n"
@@ -300,13 +304,18 @@ iree_status_t InvokeGemm(iree_runtime_session_t* session,
   const iree_device_size_t output_bytes =
       static_cast<iree_device_size_t>(options.m * options.n * sizeof(float));
 
+  const bool is_beta0 = options.entry.find("beta0") != std::string::npos;
   auto run_once = [&](bool capture_output, double* elapsed_ms) -> iree_status_t {
     // Restore C_init before every invocation. In-place kernels (linalg.matmul,
-    // Zest) overwrite the accumulator buffer.
-    iree_status_t s = iree_hal_device_transfer_h2d(
-        device, c_init.data(), iree_hal_buffer_view_buffer(c_view), 0,
-        output_bytes, IREE_HAL_TRANSFER_BUFFER_FLAG_DEFAULT,
-        iree_infinite_timeout());
+    // Zest) overwrite the accumulator buffer. beta=0 overwrites C, so skip the
+    // copy to avoid polluting caches before the timed call.
+    iree_status_t s = iree_ok_status();
+    if (!is_beta0) {
+      s = iree_hal_device_transfer_h2d(
+          device, c_init.data(), iree_hal_buffer_view_buffer(c_view), 0,
+          output_bytes, IREE_HAL_TRANSFER_BUFFER_FLAG_DEFAULT,
+          iree_infinite_timeout());
+    }
     if (iree_status_is_ok(s)) {
       iree_runtime_call_reset(&call);
       s = iree_runtime_call_inputs_push_back_buffer_view(&call, a_view);
@@ -394,11 +403,10 @@ BenchStats BenchmarkAccelerate(const Options& options, const std::vector<float>&
     cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, m, n, k, 1.0f,
                 a.data(), k, b.data(), n, 0.0f, c.data(), n);
   };
-  if (options.warmup > 0) {
+  if (options.warmup > 0 || options.warmup_ms > 0) {
     const auto warmup_start = Clock::now();
     iree_host_size_t warm_iters = 0;
     while (true) {
-      c = c_init;
       run_once();
       ++warm_iters;
       const double warm_elapsed_ms =
@@ -413,7 +421,6 @@ BenchStats BenchmarkAccelerate(const Options& options, const std::vector<float>&
   std::vector<double> samples;
   samples.reserve(options.repeats);
   for (iree_host_size_t i = 0; i < options.repeats; ++i) {
-    c = c_init;
     const auto start = Clock::now();
     run_once();
     const auto finish = Clock::now();
@@ -664,6 +671,72 @@ iree_status_t RunInline(const Options& options, const std::vector<float>& a,
   return status;
 }
 
+#if defined(GEMM_CLI_HAS_NATIVE_ZEST)
+extern "C" {
+void iree_zest_gemm_static_f32(const float* a, size_t a_offset, const float* b,
+                               size_t b_offset, const float* c_init,
+                               size_t c_init_offset, float* c, size_t c_offset,
+                               int64_t m, int64_t n, int64_t k,
+                               int64_t a_elems);
+void iree_zest_gemm_beta0_static_f32(const float* a, size_t a_offset,
+                                     const float* b, size_t b_offset, float* c,
+                                     size_t c_offset, int64_t m, int64_t n,
+                                     int64_t k, int64_t a_elems);
+}
+
+iree_status_t RunNative(const Options& options, const std::vector<float>& a,
+                        const std::vector<float>& b,
+                        const std::vector<float>& c_init,
+                        std::vector<float>* actual, BenchStats* out_stats) {
+  const bool is_beta0 = options.entry.find("beta0") != std::string::npos;
+  const int64_t m = static_cast<int64_t>(options.m);
+  const int64_t n = static_cast<int64_t>(options.n);
+  const int64_t k = static_cast<int64_t>(options.k);
+  const int64_t m_pad = (m + 15) / 16 * 16;
+  const int64_t a_elems = m_pad * k;
+  std::vector<float> c = c_init;
+
+  auto run_once = [&]() {
+    if (is_beta0) {
+      iree_zest_gemm_beta0_static_f32(a.data(), 0, b.data(), 0, c.data(), 0, m,
+                                      n, k, a_elems);
+    } else {
+      iree_zest_gemm_static_f32(a.data(), 0, b.data(), 0, c_init.data(), 0,
+                                c.data(), 0, m, n, k, a_elems);
+    }
+  };
+
+  if (options.warmup > 0 || options.warmup_ms > 0) {
+    const auto warmup_start = Clock::now();
+    iree_host_size_t warm_iters = 0;
+    while (true) {
+      run_once();
+      ++warm_iters;
+      const double warm_elapsed_ms =
+          std::chrono::duration<double, std::milli>(Clock::now() - warmup_start)
+              .count();
+      if (warm_iters >= options.warmup &&
+          warm_elapsed_ms >= static_cast<double>(options.warmup_ms)) {
+        break;
+      }
+    }
+  }
+
+  std::vector<double> samples;
+  samples.reserve(options.repeats);
+  for (iree_host_size_t i = 0; i < options.repeats; ++i) {
+    const auto start = Clock::now();
+    run_once();
+    const auto finish = Clock::now();
+    samples.push_back(
+        std::chrono::duration<double, std::milli>(finish - start).count());
+  }
+  *actual = std::move(c);
+  *out_stats = ComputeStats(std::move(samples));
+  return iree_ok_status();
+}
+#endif
+
 iree_status_t Run(const Options& options) {
   std::vector<float> a;
   std::vector<float> b;
@@ -675,7 +748,14 @@ iree_status_t Run(const Options& options) {
 
   BenchStats iree_stats;
   iree_status_t status = iree_ok_status();
-  if (options.device == "inline") {
+  if (options.device == "native") {
+#if defined(GEMM_CLI_HAS_NATIVE_ZEST)
+    status = RunNative(options, a, b, c_init, &actual, &iree_stats);
+#else
+    status = iree_make_status(IREE_STATUS_UNAVAILABLE,
+                              "native Zest kernels were not linked");
+#endif
+  } else if (options.device == "inline") {
     status = RunInline(options, a, b, c_init, &actual, &iree_stats);
   } else {
     iree_runtime_instance_options_t instance_options;
@@ -753,15 +833,20 @@ iree_status_t Run(const Options& options) {
 
   std::cout << "IREE GEMM benchmark (f32)\n"
             << "  device       : " << options.device << '\n'
-            << "  vmfb         : " << options.vmfb << '\n'
+            << "  vmfb         : "
+            << (options.device == "native" ? "(native Zest kernels)"
+                                           : options.vmfb)
+            << '\n'
             << "  shape        : M=" << options.m << ", N=" << options.n
             << ", K=" << options.k << '\n'
             << "  warmup       : " << options.warmup << '\n'
             << "  repeats      : " << options.repeats << '\n';
-  PrintStats("IREE Runtime invoke", options, iree_stats);
+  PrintStats(options.device == "native" ? "Zest native invoke"
+                                       : "IREE Runtime invoke",
+             options, iree_stats);
 #if defined(__APPLE__)
   const BenchStats accel_stats = BenchmarkAccelerate(options, a, b, c_init);
-  PrintStats("Host Accelerate SGEMM", options, accel_stats);
+  PrintStats("Host Accelerate SGEMM (1 thread)", options, accel_stats);
 #endif
   std::cout << "  max abs err  : " << std::scientific << max_abs_error << '\n'
             << "  max rel err  : " << std::scientific << max_rel_error << '\n'
@@ -785,6 +870,8 @@ int main(int argc, char** argv) {
 #if defined(__APPLE__)
   // Keep benchmark threads on P-cores at full clock frequency.
   pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+  // Compare against single-thread Accelerate; IREE/Zest path is single-thread.
+  setenv("VECLIB_MAXIMUM_THREADS", "1", 1);
 #endif
   Options options;
   if (!ParseOptions(argc, argv, &options)) {

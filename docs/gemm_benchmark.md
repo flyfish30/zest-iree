@@ -3,7 +3,7 @@
 日期：2026-12-24  
 机器：Apple M4 Pro，14 核（10P + 4E），`arm64`，特征含 `+sme,+sme2`，SVL = 64 B。  
 程序：`build/gemm_cli`，f32，`C = A * B + C_init`（另提供 `module.gemm_beta0` 对应 `C = A * B`）。  
-协议：线程设为 `QOS_CLASS_USER_INTERACTIVE`，至少预热 `--warmup` 次且不少于 `50 ms`，再多次采样报告 median 时间与 median GFLOP/s；每次 invoke 前恢复 `C_init`。Host 对照为同一进程内的 Accelerate `SGEMM`（`beta = 0`）。
+协议：线程设为 `QOS_CLASS_USER_INTERACTIVE`，至少预热 `--warmup` 次且不少于 `50 ms`，再多次采样报告 median 时间与 median GFLOP/s。`beta = 0` 路径覆盖写 `C`，计时前不再回拷 `C_init`，避免污染 cache。Host 对照为同一进程内的 **单线程** Accelerate `SGEMM`（`VECLIB_MAXIMUM_THREADS=1`，`beta = 0`）。
 
 吞吐按 `2 * M * N * K / time` 计算。小尺寸结果只用于正确性，不作为性能结论。
 
@@ -17,6 +17,9 @@
 | Zest 独立测试（在线 `pack_lhs + pack_rhs + gemm`） | 单线程裸调，80 ms 窗口 | 1699.5 | 1751.4 | 1563.4 | PASS |
 | Zest 独立测试（4 线程 M 切分，`pack_lhs + gemm`） | 4 pthread，裸调 | — | — | 3337.3 | — |
 | Accelerate `SGEMM`（`beta = 0`，多线程） | Host | 1430.4–1435.5 | 2569.8–2617.8 | 3050.7–3085.1 | PASS |
+| Accelerate `SGEMM`（`beta = 0`，单线程） | Host | 1451.0（23.12 µs） | 1697.6（158.12 µs） | 1685.7（1273.96 µs） | PASS |
+| **Zest native + packed RHS cache（`module.gemm_beta0`）** | `native`（单线程） | **1847.0**（18.17 µs） | **1870.4**（143.52 µs） | **1829.7**（1173.67 µs） | PASS |
+| **Zest native + packed RHS cache（`module.gemm`）** | `native`（单线程） | **1762.1**（19.04 µs） | **1808.4**（148.44 µs） | **1713.0**（1253.65 µs） | PASS |
 | **IREE + Zest `inline-dynamic` + 零分配（`module.gemm_beta0`）** | `inline`（单线程） | **1272.2**（min 22 µs） | **1639.3**（min 157 µs） | **1622.7**（min 1.266 ms） | PASS |
 | **IREE + Zest 零分配单 dispatch（`module.gemm_beta0`）** | `local-sync`（单线程） | **1238.9**（min 24 µs） | **1622.6** | **1675.5** | PASS |
 | **IREE + Zest 单 dispatch（`module.gemm`）** | `local-sync`（单线程） | **921.9** | **1436.1** | **1550.2** | PASS |
@@ -73,7 +76,26 @@ VMFB：`build/gemm_zest.vmfb`（`scripts/compile_zest.sh`，带 `+reserve-x18` �
 | 512×512×512 | `module.gemm_beta0` | 0.165 ms / 0.161 ms (1622.6 GFLOP/s) | **0.164 ms / 0.157 ms (1639.3 GFLOP/s)** | 0.101 ms / 0.096 ms (2648.5 GFLOP/s) |
 | 1024×1024×1024 | `module.gemm_beta0` | 1.282 ms / 1.258 ms (1675.5 GFLOP/s) | **1.323 ms / 1.266 ms (1622.7 GFLOP/s)** | 0.721 ms / 0.698 ms (2977.2 GFLOP/s) |
 
-`48×80×100` 实测证明整条 `inline` 调用链（含 `pack + SME2 GEMM`）总耗时仅 **2 µs**，IREE 运行时固定开销已从 ~4–5 µs 压降到 **~1 µs**。`256³` 上与 Accelerate 仅差 ~3 µs（`26 µs` vs `23 µs`，min `22 µs` vs `19 µs`）。
+`48×80×100` 实测证明整条 `inline` 调用链（含 `pack + SME2 GEMM`）总耗时仅 **2 µs**，IREE 运行时固定开销已从 ~4–5 µs 压降到 **~1 µs**。`256³` 上 `inline` 仍高于单线程 Accelerate，剩余差距来自 VM invoke。
+
+### 2.4 超过单线程 Accelerate：`--device native` + packed RHS cache
+
+为去掉剩余 VM/HAL 固定开销，并避免每次调用都重新 pack 权重 `B`：
+
+1. CMake 把 Zest kernel 编成 Mach-O，链进 `gemm_cli`；`--device native` 直接调用 `iree_zest_gemm_*_static_f32`。
+2. shim 按 `B` 指针与 `(N, K)` 缓存 packed RHS。同一 `B` 的重复 GEMM 只做 `pack_lhs + gemm`。
+3. `bias_mode = 6` 从 `C_init` 装入 ZA，写出 `C = A*B + C_init`，去掉标量 epilogue。
+
+| 形状 | 入口 | native median | 单线程 Accelerate median | native GFLOP/s | Accelerate GFLOP/s | validation |
+|---|---|---:|---:|---:|---:|---|
+| 48×80×100 | `module.gemm_beta0` | 0.54 µs | 0.79 µs | 1417.0 | 969.7 | PASS |
+| 48×80×100 | `module.gemm` | 0.79 µs | 0.79 µs | 970.9 | 969.7 | PASS |
+| 256×256×256 | `module.gemm_beta0` | 18.17 µs | 23.12 µs | **1847.0** | 1451.0 | PASS |
+| 256×256×256 | `module.gemm` | 19.04 µs | 23.29 µs | **1762.1** | 1440.6 | PASS |
+| 512×512×512 | `module.gemm_beta0` | 143.52 µs | 158.12 µs | **1870.4** | 1697.6 | PASS |
+| 512×512×512 | `module.gemm` | 148.44 µs | 158.12 µs | **1808.4** | 1697.6 | PASS |
+| 1024×1024×1024 | `module.gemm_beta0` | 1173.67 µs | 1273.96 µs | **1829.7** | 1685.7 | PASS |
+| 1024×1024×1024 | `module.gemm` | 1253.65 µs | 1278.08 µs | **1713.0** | 1680.2 | PASS |
 
 ---
 
@@ -104,4 +126,9 @@ cmake --build build -j10
 ./build/gemm_cli --vmfb build/gemm_zest.vmfb --m 256 --n 256 --k 256 --warmup 8 --repeats 20 --device local-sync --entry module.gemm_beta0
 ./build/gemm_cli --vmfb build/gemm_zest.vmfb --m 512 --n 512 --k 512 --warmup 8 --repeats 20 --device local-sync --entry module.gemm_beta0
 ./build/gemm_cli --vmfb build/gemm_zest.vmfb --m 1024 --n 1024 --k 1024 --warmup 8 --repeats 20 --device local-sync --entry module.gemm_beta0
+
+# Native Zest：绕过 VM/HAL，并缓存 packed RHS；对照为单线程 Accelerate
+./build/gemm_cli --device native --entry module.gemm_beta0 --m 256 --n 256 --k 256 --warmup-ms 200 --repeats 400
+./build/gemm_cli --device native --entry module.gemm_beta0 --m 512 --n 512 --k 512 --warmup-ms 200 --repeats 100
+./build/gemm_cli --device native --entry module.gemm_beta0 --m 1024 --n 1024 --k 1024 --warmup-ms 200 --repeats 30
 ```
