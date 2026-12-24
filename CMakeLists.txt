@@ -58,6 +58,14 @@ add_executable(gemm_cli src/main.cpp)
 if(IREE_RUNTIME_TARGET)
   message(STATUS "Using IREE Runtime CMake target: ${IREE_RUNTIME_TARGET}")
   target_link_libraries(gemm_cli PRIVATE ${IREE_RUNTIME_TARGET})
+  foreach(_inline_target IN ITEMS
+      iree_modules_hal_inline_inline
+      iree_modules_hal_loader_loader
+      iree_hal_local_loaders_embedded_elf_loader)
+    if(TARGET ${_inline_target})
+      target_link_libraries(gemm_cli PRIVATE ${_inline_target})
+    endif()
+  endforeach()
 else()
   # Simple shared-library/header fallback. This is suitable only if the
   # installed Runtime library is self-contained or its dependencies are

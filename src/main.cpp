@@ -4,10 +4,27 @@
 
 #include <iree/async/util/proactor_pool.h>
 #include <iree/base/threading/numa.h>
+#include <iree/hal/local/loaders/embedded_elf_loader.h>
+#include <iree/modules/hal/inline/module.h>
+#include <iree/modules/hal/loader/module.h>
 #include <iree/runtime/api.h>
+
+// Forward-declared directly because the installed iree/vm/bytecode/module.h
+// transitively includes a generated flatcc header not shipped in /usr/local.
+extern "C" {
+typedef enum iree_vm_bytecode_module_flags_e {
+  IREE_VM_BYTECODE_MODULE_FLAG_NONE = 0,
+} iree_vm_bytecode_module_flags_t;
+
+IREE_API_EXPORT iree_status_t iree_vm_bytecode_module_create(
+    iree_vm_instance_t* instance, iree_vm_bytecode_module_flags_t flags,
+    iree_const_byte_span_t archive_contents, iree_allocator_t archive_allocator,
+    iree_allocator_t allocator, iree_vm_module_t** out_module);
+}
 
 #if defined(__APPLE__)
 #include <Accelerate/Accelerate.h>
+#include <pthread/qos.h>
 #endif
 
 #include <algorithm>
@@ -17,6 +34,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -34,9 +53,11 @@ struct Options {
   iree_host_size_t n = 128;
   iree_host_size_t k = 128;
   iree_host_size_t warmup = 5;
+  iree_host_size_t warmup_ms = 50;
   iree_host_size_t repeats = 20;
   std::string vmfb = "build/gemm.vmfb";
   std::string device = "local-task";
+  std::string entry = "module.gemm";
   bool print_matrix = false;
 };
 
@@ -55,10 +76,12 @@ void PrintUsage(const char* argv0) {
       << "  --m INT          M dimension (default: 128)\n"
       << "  --n INT          N dimension (default: 128)\n"
       << "  --k INT          K dimension (default: 128)\n"
-      << "  --warmup INT     Warm-up invocations (default: 5)\n"
+      << "  --warmup INT     Minimum warm-up invocations (default: 5)\n"
+      << "  --warmup-ms INT  Minimum warm-up duration in ms (default: 50)\n"
       << "  --repeats INT    Timed invocations (default: 20)\n"
       << "  --vmfb PATH      Compiled IREE module (default: build/gemm.vmfb)\n"
       << "  --device URI     HAL device URI (default: local-task)\n"
+      << "  --entry NAME     VM function name (default: module.gemm)\n"
       << "  --print          Print up to a 6x6 corner of C\n"
       << "  --help           Show this help\n";
 }
@@ -144,8 +167,9 @@ bool ParseOptions(int argc, char** argv, Options* options) {
     } else if (arg == "--print") {
       options->print_matrix = true;
     } else if (arg == "--m" || arg == "--n" || arg == "--k" ||
-               arg == "--warmup" || arg == "--repeats" ||
-               arg == "--vmfb" || arg == "--device") {
+               arg == "--warmup" || arg == "--warmup-ms" ||
+               arg == "--repeats" || arg == "--vmfb" || arg == "--device" ||
+               arg == "--entry") {
       if (i + 1 >= argc) {
         std::cerr << "Missing value after " << arg << "\n";
         return false;
@@ -159,12 +183,16 @@ bool ParseOptions(int argc, char** argv, Options* options) {
         if (!ParseSize(value, &options->k)) return false;
       } else if (arg == "--warmup") {
         if (!ParseNonNegativeSize(value, &options->warmup)) return false;
+      } else if (arg == "--warmup-ms") {
+        if (!ParseNonNegativeSize(value, &options->warmup_ms)) return false;
       } else if (arg == "--repeats") {
         if (!ParseSize(value, &options->repeats)) return false;
       } else if (arg == "--vmfb") {
         options->vmfb = value;
       } else if (arg == "--device") {
         options->device = value;
+      } else if (arg == "--entry") {
+        options->entry = value;
       }
     } else {
       std::cerr << "Unknown option: " << arg << "\n";
@@ -247,6 +275,7 @@ iree_status_t InvokeGemm(iree_runtime_session_t* session,
 
   iree_hal_buffer_view_t* a_view = nullptr;
   iree_hal_buffer_view_t* b_view = nullptr;
+  iree_hal_buffer_view_t* c_view = nullptr;
   iree_runtime_call_t call = {};
   bool call_initialized = false;
 
@@ -257,65 +286,92 @@ iree_status_t InvokeGemm(iree_runtime_session_t* session,
                                  options.n, b, &b_view);
   }
   if (iree_status_is_ok(status)) {
+    status = CreateF32MatrixView(device, device_allocator, options.m,
+                                 options.n, c_init, &c_view);
+  }
+  if (iree_status_is_ok(status)) {
     status = iree_runtime_call_initialize_by_name(
-        session, iree_make_cstring_view("module.gemm"), &call);
+        session, iree_make_cstring_view(options.entry.c_str()), &call);
     call_initialized = iree_status_is_ok(status);
   }
 
-  const iree_host_size_t total_iterations = options.warmup + options.repeats;
   std::vector<double> samples;
   samples.reserve(options.repeats);
   const iree_device_size_t output_bytes =
       static_cast<iree_device_size_t>(options.m * options.n * sizeof(float));
 
-  for (iree_host_size_t iteration = 0;
-       iree_status_is_ok(status) && iteration < total_iterations;
-       ++iteration) {
-    // Recreate C_init every invocation. Some kernels, including linalg.matmul,
-    // may overwrite the accumulator input in place.
-    iree_hal_buffer_view_t* c_view = nullptr;
-    status = CreateF32MatrixView(device, device_allocator, options.m, options.n,
-                                 c_init, &c_view);
-    if (iree_status_is_ok(status)) {
+  auto run_once = [&](bool capture_output, double* elapsed_ms) -> iree_status_t {
+    // Restore C_init before every invocation. In-place kernels (linalg.matmul,
+    // Zest) overwrite the accumulator buffer.
+    iree_status_t s = iree_hal_device_transfer_h2d(
+        device, c_init.data(), iree_hal_buffer_view_buffer(c_view), 0,
+        output_bytes, IREE_HAL_TRANSFER_BUFFER_FLAG_DEFAULT,
+        iree_infinite_timeout());
+    if (iree_status_is_ok(s)) {
       iree_runtime_call_reset(&call);
-      status = iree_runtime_call_inputs_push_back_buffer_view(&call, a_view);
+      s = iree_runtime_call_inputs_push_back_buffer_view(&call, a_view);
     }
-    if (iree_status_is_ok(status)) {
-      status = iree_runtime_call_inputs_push_back_buffer_view(&call, b_view);
+    if (iree_status_is_ok(s)) {
+      s = iree_runtime_call_inputs_push_back_buffer_view(&call, b_view);
     }
-    if (iree_status_is_ok(status)) {
-      status = iree_runtime_call_inputs_push_back_buffer_view(&call, c_view);
+    if (iree_status_is_ok(s)) {
+      s = iree_runtime_call_inputs_push_back_buffer_view(&call, c_view);
     }
 
     Clock::time_point start;
     Clock::time_point finish;
-    if (iree_status_is_ok(status)) {
+    if (iree_status_is_ok(s)) {
       start = Clock::now();
-      status = iree_runtime_call_invoke(&call, /*flags=*/0);
+      s = iree_runtime_call_invoke(&call, /*flags=*/0);
       finish = Clock::now();
     }
 
     iree_hal_buffer_view_t* output_view = nullptr;
-    if (iree_status_is_ok(status)) {
-      status = iree_runtime_call_outputs_pop_front_buffer_view(&call,
-                                                                &output_view);
+    if (iree_status_is_ok(s)) {
+      s = iree_runtime_call_outputs_pop_front_buffer_view(&call, &output_view);
     }
-    if (iree_status_is_ok(status) && iteration + 1 == total_iterations) {
+    if (iree_status_is_ok(s) && capture_output) {
       result->resize(options.m * options.n);
-      status = iree_hal_device_transfer_d2h(
+      s = iree_hal_device_transfer_d2h(
           device, iree_hal_buffer_view_buffer(output_view), 0, result->data(),
           output_bytes, IREE_HAL_TRANSFER_BUFFER_FLAG_DEFAULT,
           iree_infinite_timeout());
     }
     if (output_view) iree_hal_buffer_view_release(output_view);
-    if (c_view) iree_hal_buffer_view_release(c_view);
+    if (iree_status_is_ok(s) && elapsed_ms) {
+      *elapsed_ms =
+          std::chrono::duration<double, std::milli>(finish - start).count();
+    }
+    return s;
+  };
 
-    if (iree_status_is_ok(status) && iteration >= options.warmup) {
-      samples.push_back(
-          std::chrono::duration<double, std::milli>(finish - start).count());
+  if (iree_status_is_ok(status) && options.warmup > 0) {
+    const auto warmup_start = Clock::now();
+    iree_host_size_t warm_iters = 0;
+    while (iree_status_is_ok(status)) {
+      status = run_once(/*capture_output=*/false, nullptr);
+      ++warm_iters;
+      const double warm_elapsed_ms =
+          std::chrono::duration<double, std::milli>(Clock::now() - warmup_start)
+              .count();
+      if (warm_iters >= options.warmup &&
+          warm_elapsed_ms >= static_cast<double>(options.warmup_ms)) {
+        break;
+      }
     }
   }
 
+  for (iree_host_size_t rep = 0;
+       iree_status_is_ok(status) && rep < options.repeats; ++rep) {
+    double elapsed_ms = 0.0;
+    const bool is_last = (rep + 1 == options.repeats);
+    status = run_once(/*capture_output=*/is_last, &elapsed_ms);
+    if (iree_status_is_ok(status)) {
+      samples.push_back(elapsed_ms);
+    }
+  }
+
+  if (c_view) iree_hal_buffer_view_release(c_view);
   if (a_view) iree_hal_buffer_view_release(a_view);
   if (b_view) iree_hal_buffer_view_release(b_view);
   if (call_initialized) iree_runtime_call_deinitialize(&call);
@@ -338,9 +394,21 @@ BenchStats BenchmarkAccelerate(const Options& options, const std::vector<float>&
     cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, m, n, k, 1.0f,
                 a.data(), k, b.data(), n, 0.0f, c.data(), n);
   };
-  for (iree_host_size_t i = 0; i < options.warmup; ++i) {
-    c = c_init;
-    run_once();
+  if (options.warmup > 0) {
+    const auto warmup_start = Clock::now();
+    iree_host_size_t warm_iters = 0;
+    while (true) {
+      c = c_init;
+      run_once();
+      ++warm_iters;
+      const double warm_elapsed_ms =
+          std::chrono::duration<double, std::milli>(Clock::now() - warmup_start)
+              .count();
+      if (warm_iters >= options.warmup &&
+          warm_elapsed_ms >= static_cast<double>(options.warmup_ms)) {
+        break;
+      }
+    }
   }
   std::vector<double> samples;
   samples.reserve(options.repeats);
@@ -373,6 +441,229 @@ void PrintCorner(const std::vector<float>& matrix, iree_host_size_t rows,
   }
 }
 
+iree_status_t MakeHeapBufferView(iree_hal_allocator_t* allocator,
+                                 const float* data, iree_host_size_t rows,
+                                 iree_host_size_t cols,
+                                 iree_hal_buffer_view_t** out_view) {
+  iree_hal_buffer_params_t params = {};
+  params.type = IREE_HAL_MEMORY_TYPE_HOST_LOCAL |
+                IREE_HAL_MEMORY_TYPE_DEVICE_VISIBLE;
+  params.access = IREE_HAL_MEMORY_ACCESS_ALL;
+  params.usage = IREE_HAL_BUFFER_USAGE_DEFAULT;
+  const iree_device_size_t byte_length =
+      static_cast<iree_device_size_t>(rows) * cols * sizeof(float);
+  iree_hal_buffer_t* buffer = nullptr;
+  IREE_RETURN_IF_ERROR(iree_hal_allocator_allocate_buffer(
+      allocator, params, byte_length, &buffer));
+  iree_status_t status = iree_hal_buffer_map_write(buffer, 0, data, byte_length);
+  if (iree_status_is_ok(status)) {
+    const iree_hal_dim_t shape[2] = {rows, cols};
+    status = iree_hal_buffer_view_create(
+        buffer, 2, shape, IREE_HAL_ELEMENT_TYPE_FLOAT_32,
+        IREE_HAL_ENCODING_TYPE_DENSE_ROW_MAJOR, iree_allocator_system(),
+        out_view);
+  }
+  iree_hal_buffer_release(buffer);
+  return status;
+}
+
+iree_status_t RunInline(const Options& options, const std::vector<float>& a,
+                        const std::vector<float>& b,
+                        const std::vector<float>& c_init,
+                        std::vector<float>* actual, BenchStats* out_stats) {
+  std::ifstream file(options.vmfb, std::ios::binary | std::ios::ate);
+  if (!file) {
+    return iree_make_status(IREE_STATUS_NOT_FOUND, "failed to open VMFB: %s",
+                            options.vmfb.c_str());
+  }
+  const std::streamsize file_size = file.tellg();
+  file.seekg(0, std::ios::beg);
+  std::vector<uint8_t> vmfb_bytes(static_cast<size_t>(file_size));
+  if (!file.read(reinterpret_cast<char*>(vmfb_bytes.data()), file_size)) {
+    return iree_make_status(IREE_STATUS_DATA_LOSS, "failed to read VMFB: %s",
+                            options.vmfb.c_str());
+  }
+
+  iree_allocator_t host_allocator = iree_allocator_system();
+  iree_vm_instance_t* vm_instance = nullptr;
+  iree_hal_allocator_t* device_allocator = nullptr;
+  iree_vm_module_t* hal_inline_module = nullptr;
+  iree_vm_module_t* hal_loader_module = nullptr;
+  iree_vm_module_t* bytecode_module = nullptr;
+  iree_vm_context_t* context = nullptr;
+  iree_hal_buffer_view_t* a_view = nullptr;
+  iree_hal_buffer_view_t* b_view = nullptr;
+  iree_hal_buffer_view_t* c_view = nullptr;
+  iree_vm_list_t* inputs = nullptr;
+  iree_vm_list_t* outputs = nullptr;
+
+  iree_status_t status = iree_vm_instance_create(
+      IREE_VM_TYPE_CAPACITY_DEFAULT, host_allocator, &vm_instance);
+  if (iree_status_is_ok(status)) {
+    status = iree_hal_module_register_inline_types(vm_instance);
+  }
+  if (iree_status_is_ok(status)) {
+    status = iree_hal_module_register_loader_types(vm_instance);
+  }
+  if (iree_status_is_ok(status)) {
+    status = iree_hal_allocator_create_heap(iree_make_cstring_view("inline"),
+                                            host_allocator, host_allocator,
+                                            &device_allocator);
+  }
+  if (iree_status_is_ok(status)) {
+    status = iree_hal_inline_module_create(
+        vm_instance, IREE_HAL_INLINE_MODULE_FLAG_NONE,
+        iree_hal_module_debug_sink_stdio(stderr), device_allocator,
+        host_allocator, &hal_inline_module);
+  }
+  if (iree_status_is_ok(status)) {
+    iree_hal_executable_loader_t* elf_loader = nullptr;
+    status = iree_hal_embedded_elf_loader_create(
+        /*plugin_manager=*/nullptr, host_allocator, &elf_loader);
+    if (iree_status_is_ok(status)) {
+      status = iree_hal_loader_module_create(
+          vm_instance, IREE_HAL_LOADER_MODULE_FLAG_NONE, /*loader_count=*/1,
+          &elf_loader, host_allocator, &hal_loader_module);
+      iree_hal_executable_loader_release(elf_loader);
+    }
+  }
+  if (iree_status_is_ok(status)) {
+    status = iree_vm_bytecode_module_create(
+        vm_instance, IREE_VM_BYTECODE_MODULE_FLAG_NONE,
+        iree_make_const_byte_span(vmfb_bytes.data(), vmfb_bytes.size()),
+        iree_allocator_null(), host_allocator, &bytecode_module);
+  }
+  if (iree_status_is_ok(status)) {
+    iree_vm_module_t* modules[] = {hal_inline_module, hal_loader_module,
+                                   bytecode_module};
+    status = iree_vm_context_create_with_modules(
+        vm_instance, IREE_VM_CONTEXT_FLAG_NONE, IREE_ARRAYSIZE(modules),
+        modules, host_allocator, &context);
+  }
+
+  iree_vm_function_t function = {};
+  if (iree_status_is_ok(status)) {
+    status = iree_vm_context_resolve_function(
+        context, iree_make_cstring_view(options.entry.c_str()), &function);
+  }
+  if (iree_status_is_ok(status)) {
+    status = MakeHeapBufferView(device_allocator, a.data(), options.m,
+                                options.k, &a_view);
+  }
+  if (iree_status_is_ok(status)) {
+    status = MakeHeapBufferView(device_allocator, b.data(), options.k,
+                                options.n, &b_view);
+  }
+  if (iree_status_is_ok(status)) {
+    status = MakeHeapBufferView(device_allocator, c_init.data(), options.m,
+                                options.n, &c_view);
+  }
+  if (iree_status_is_ok(status)) {
+    status = iree_vm_list_create(iree_vm_make_undefined_type_def(), 3,
+                                 host_allocator, &inputs);
+  }
+  if (iree_status_is_ok(status)) {
+    status = iree_vm_list_create(iree_vm_make_undefined_type_def(), 1,
+                                 host_allocator, &outputs);
+  }
+  if (iree_status_is_ok(status)) {
+    iree_vm_ref_t a_ref = iree_hal_buffer_view_retain_ref(a_view);
+    iree_vm_ref_t b_ref = iree_hal_buffer_view_retain_ref(b_view);
+    iree_vm_ref_t c_ref = iree_hal_buffer_view_retain_ref(c_view);
+    status = iree_vm_list_push_ref_move(inputs, &a_ref);
+    if (iree_status_is_ok(status)) {
+      status = iree_vm_list_push_ref_move(inputs, &b_ref);
+    }
+    if (iree_status_is_ok(status)) {
+      status = iree_vm_list_push_ref_move(inputs, &c_ref);
+    }
+    iree_vm_ref_release(&a_ref);
+    iree_vm_ref_release(&b_ref);
+    iree_vm_ref_release(&c_ref);
+  }
+
+  const bool is_beta0 = options.entry.find("beta0") != std::string::npos;
+  const iree_device_size_t c_bytes =
+      static_cast<iree_device_size_t>(options.m) * options.n * sizeof(float);
+  auto restore_c = [&]() -> iree_status_t {
+    if (is_beta0) return iree_ok_status();
+    return iree_hal_buffer_map_write(iree_hal_buffer_view_buffer(c_view), 0,
+                                     c_init.data(), c_bytes);
+  };
+
+  if (iree_status_is_ok(status) &&
+      (options.warmup > 0 || options.warmup_ms > 0)) {
+    const auto warmup_start = Clock::now();
+    iree_host_size_t warm_iters = 0;
+    while (iree_status_is_ok(status)) {
+      status = restore_c();
+      if (!iree_status_is_ok(status)) break;
+      status = iree_vm_list_resize(outputs, 0);
+      if (!iree_status_is_ok(status)) break;
+      status = iree_vm_invoke(context, function, IREE_VM_INVOCATION_FLAG_NONE,
+                              /*policy=*/nullptr, inputs, outputs,
+                              host_allocator);
+      if (!iree_status_is_ok(status)) break;
+      ++warm_iters;
+      const double warm_elapsed_ms =
+          std::chrono::duration<double, std::milli>(Clock::now() - warmup_start)
+              .count();
+      if (warm_iters >= options.warmup &&
+          warm_elapsed_ms >= static_cast<double>(options.warmup_ms)) {
+        break;
+      }
+    }
+  }
+
+  std::vector<double> samples;
+  samples.reserve(options.repeats);
+  for (iree_host_size_t iter = 0;
+       iree_status_is_ok(status) && iter < options.repeats; ++iter) {
+    status = restore_c();
+    if (!iree_status_is_ok(status)) break;
+    status = iree_vm_list_resize(outputs, 0);
+    if (!iree_status_is_ok(status)) break;
+    const auto start = Clock::now();
+    status = iree_vm_invoke(context, function, IREE_VM_INVOCATION_FLAG_NONE,
+                            /*policy=*/nullptr, inputs, outputs,
+                            host_allocator);
+    const auto finish = Clock::now();
+    if (!iree_status_is_ok(status)) break;
+    samples.push_back(
+        std::chrono::duration<double, std::milli>(finish - start).count());
+  }
+
+  if (iree_status_is_ok(status)) {
+    iree_hal_buffer_view_t* out_view =
+        static_cast<iree_hal_buffer_view_t*>(iree_vm_list_get_ref_deref(
+            outputs, 0, iree_hal_buffer_view_type()));
+    if (!out_view) {
+      status = iree_make_status(IREE_STATUS_INTERNAL,
+                                "inline VM call returned no buffer view");
+    } else {
+      actual->resize(options.m * options.n);
+      status = iree_hal_buffer_map_read(iree_hal_buffer_view_buffer(out_view),
+                                        0, actual->data(), c_bytes);
+    }
+  }
+  if (iree_status_is_ok(status)) {
+    *out_stats = ComputeStats(std::move(samples));
+  }
+
+  iree_vm_list_release(outputs);
+  iree_vm_list_release(inputs);
+  iree_hal_buffer_view_release(c_view);
+  iree_hal_buffer_view_release(b_view);
+  iree_hal_buffer_view_release(a_view);
+  iree_vm_context_release(context);
+  iree_vm_module_release(bytecode_module);
+  iree_vm_module_release(hal_loader_module);
+  iree_vm_module_release(hal_inline_module);
+  iree_hal_allocator_release(device_allocator);
+  iree_vm_instance_release(vm_instance);
+  return status;
+}
+
 iree_status_t Run(const Options& options) {
   std::vector<float> a;
   std::vector<float> b;
@@ -382,58 +673,62 @@ iree_status_t Run(const Options& options) {
   FillInputs(options, &a, &b, &c_init);
   ComputeReference(options, a, b, c_init, &expected);
 
-  iree_runtime_instance_options_t instance_options;
-  iree_runtime_instance_options_initialize(&instance_options);
-  iree_runtime_instance_options_use_all_available_drivers(&instance_options);
-
-  iree_runtime_instance_t* instance = nullptr;
-  iree_hal_device_t* device = nullptr;
-  iree_runtime_session_t* session = nullptr;
-  iree_async_proactor_pool_t* proactor_pool = nullptr;
-
-  iree_status_t status = iree_runtime_instance_create(
-      &instance_options, iree_allocator_system(), &instance);
-  if (iree_status_is_ok(status)) {
-    iree_allocator_t host_allocator =
-        iree_runtime_instance_host_allocator(instance);
-    // Current IREE HAL requires a proactor pool on every device create path.
-    status = iree_async_proactor_pool_create(
-        iree_numa_node_count(), /*node_ids=*/nullptr,
-        iree_async_proactor_pool_options_default(), host_allocator,
-        &proactor_pool);
-    if (iree_status_is_ok(status)) {
-      iree_hal_device_create_params_t create_params =
-          iree_hal_device_create_params_default();
-      create_params.proactor_pool = proactor_pool;
-      status = iree_hal_create_device(
-          iree_runtime_instance_driver_registry(instance),
-          iree_make_cstring_view(options.device.c_str()), &create_params,
-          host_allocator, &device);
-    }
-    // The device retains the pool; drop the caller's reference.
-    iree_async_proactor_pool_release(proactor_pool);
-  }
-  if (iree_status_is_ok(status)) {
-    iree_runtime_session_options_t session_options;
-    iree_runtime_session_options_initialize(&session_options);
-    status = iree_runtime_session_create_with_device(
-        instance, &session_options, device,
-        iree_runtime_instance_host_allocator(instance), &session);
-  }
-  if (iree_status_is_ok(status)) {
-    status = iree_runtime_session_append_bytecode_module_from_file(
-        session, options.vmfb.c_str());
-  }
-
   BenchStats iree_stats;
-  if (iree_status_is_ok(status)) {
-    status = InvokeGemm(session, device, options, a, b, c_init, &actual,
-                        &iree_stats);
-  }
+  iree_status_t status = iree_ok_status();
+  if (options.device == "inline") {
+    status = RunInline(options, a, b, c_init, &actual, &iree_stats);
+  } else {
+    iree_runtime_instance_options_t instance_options;
+    iree_runtime_instance_options_initialize(&instance_options);
+    iree_runtime_instance_options_use_all_available_drivers(&instance_options);
 
-  if (session) iree_runtime_session_release(session);
-  if (device) iree_hal_device_release(device);
-  if (instance) iree_runtime_instance_release(instance);
+    iree_runtime_instance_t* instance = nullptr;
+    iree_hal_device_t* device = nullptr;
+    iree_runtime_session_t* session = nullptr;
+    iree_async_proactor_pool_t* proactor_pool = nullptr;
+
+    status = iree_runtime_instance_create(
+        &instance_options, iree_allocator_system(), &instance);
+    if (iree_status_is_ok(status)) {
+      iree_allocator_t host_allocator =
+          iree_runtime_instance_host_allocator(instance);
+      // Current IREE HAL requires a proactor pool on every device create path.
+      status = iree_async_proactor_pool_create(
+          iree_numa_node_count(), /*node_ids=*/nullptr,
+          iree_async_proactor_pool_options_default(), host_allocator,
+          &proactor_pool);
+      if (iree_status_is_ok(status)) {
+        iree_hal_device_create_params_t create_params =
+            iree_hal_device_create_params_default();
+        create_params.proactor_pool = proactor_pool;
+        status = iree_hal_create_device(
+            iree_runtime_instance_driver_registry(instance),
+            iree_make_cstring_view(options.device.c_str()), &create_params,
+            host_allocator, &device);
+      }
+      // The device retains the pool; drop the caller's reference.
+      iree_async_proactor_pool_release(proactor_pool);
+    }
+    if (iree_status_is_ok(status)) {
+      iree_runtime_session_options_t session_options;
+      iree_runtime_session_options_initialize(&session_options);
+      status = iree_runtime_session_create_with_device(
+          instance, &session_options, device,
+          iree_runtime_instance_host_allocator(instance), &session);
+    }
+    if (iree_status_is_ok(status)) {
+      status = iree_runtime_session_append_bytecode_module_from_file(
+          session, options.vmfb.c_str());
+    }
+    if (iree_status_is_ok(status)) {
+      status = InvokeGemm(session, device, options, a, b, c_init, &actual,
+                          &iree_stats);
+    }
+
+    if (session) iree_runtime_session_release(session);
+    if (device) iree_hal_device_release(device);
+    if (instance) iree_runtime_instance_release(instance);
+  }
 
   if (!iree_status_is_ok(status)) return status;
 
@@ -487,6 +782,10 @@ iree_status_t Run(const Options& options) {
 }  // namespace
 
 int main(int argc, char** argv) {
+#if defined(__APPLE__)
+  // Keep benchmark threads on P-cores at full clock frequency.
+  pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
   Options options;
   if (!ParseOptions(argc, argv, &options)) {
     PrintUsage(argv[0]);
