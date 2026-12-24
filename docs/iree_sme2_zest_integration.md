@@ -507,7 +507,30 @@ ZA 累加不改变 dispatch 边界上的内存契约。kernel 返回前退出流
 | 512³ | 143.52 µs / 1870 GFLOP/s | 158.12 µs / 1698 GFLOP/s |
 | 1024³ | 1173.67 µs / 1830 GFLOP/s | 1273.96 µs / 1686 GFLOP/s |
 
-`module.gemm` 在同样三个尺寸上也高于单线程 Accelerate。多线程 Accelerate 在 512³ / 1024³ 仍明显更快，因为本路径保持单线程 `1x1x1`。
+`module.gemm` 在同样三个尺寸上也高于单线程 Accelerate。多线程见 §4.6.9。
+
+#### 4.6.9 多线程：不改 Zest kernel 源码
+
+`pack_lhs` / `pack_rhs` / `gemm_sme_packed` 只吃指针和形状，没有跨调用的可变全局状态。ZA 是每线程硬件状态。因此多线程 **不需要改** `kernels/zest/*.zig`。
+
+要改的是集成层：
+
+1. 旧 shim 的 `g_zest_scratch` 和 RHS cache 是进程内单份全局缓冲，并行会踩踏。现在每个 worker 有自己的 packed-LHS 槽，RHS 用原子状态机只 pack 一次。
+2. 按 M 切行。worker `tid` 调用原来的 pack/gemm，只是 `m` 换成自己的行数，A/C/C_init 指针偏到对应行。
+3. IREE dispatch 的 workgroup 数按 M 决定：`M<512` 为 1，否则为 2。每个 workgroup 读 `workgroup.id`。
+4. `--device native` 用常驻的 2 个计算线程。`--threads 0` 为自动。
+
+本机 M4 Pro 有两个 P 簇，每簇 5 个 P 核、共享一颗 SME2。CPU 编号实测为 E 核 0–3、P 簇 4–8 与 9–13。`THREAD_AFFINITY_POLICY` 在这台机器上返回 `KERN_NOT_SUPPORTED`，不能靠 Mach affinity tag 绑簇。先前 512³ 自动档开 8 线程，且 2 个计算线程常落在同一 P 簇，所以 512³ 只有约 2470 GFLOP/s，低于 Accelerate。现在 native 会探测 CPU 编号，把第二个计算线程放到对侧 P 簇，并用 spin-wait 复用这两个线程。
+
+| 形状 | native | Accelerate |
+|---|---:|---:|
+| 256³ `gemm_beta0` | 18.21 µs / 1843 GFLOP/s | 19.15 µs / 1753 GFLOP/s（单线程） |
+| 512³ `gemm_beta0` | 84.29 µs / 3185 GFLOP/s | 104.08 µs / 2579 GFLOP/s |
+| 512³ `gemm` | 86.44 µs / 3106 GFLOP/s | 104.06 µs / 2580 GFLOP/s |
+| 1024³ `gemm_beta0` | 587.69 µs / 3654 GFLOP/s | 707.31 µs / 3036 GFLOP/s |
+| 1024³ `gemm` | 596.33 µs / 3601 GFLOP/s | 704.12 µs / 3050 GFLOP/s |
+
+性能路径以 `native` 为准。IREE `local-task` 的 workgroup 调度仍然不保证两个 workgroup 落在两个 P 簇上。
 
 ### 4.7 本仓库落地顺序
 
@@ -520,7 +543,7 @@ ZA 累加不改变 dispatch 边界上的内存契约。kernel 返回前退出流
 | 5 | 256³ / 512³ / 1024³ benchmark，单线程超过 Accelerate | 已完成（`native`） |
 | 6 | 再评估 ukernel 化 | 未开始，依赖 IREE `inner_tiled` SME2 符号 |
 | 7 | 在 ZA store 前融合 ReLU / clamp | 未开始 |
-| 8 | 按 M 切分的多线程 SME2 GEMM | 未开始 |
+| 8 | 按 M 切分的多线程 SME2 GEMM | 已完成（kernel 源码不改，shim / dispatch / native 线程池切 M） |
 
 ---
 

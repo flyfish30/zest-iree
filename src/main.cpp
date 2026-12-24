@@ -24,10 +24,13 @@ IREE_API_EXPORT iree_status_t iree_vm_bytecode_module_create(
 
 #if defined(__APPLE__)
 #include <Accelerate/Accelerate.h>
+#include <pthread.h>
 #include <pthread/qos.h>
+#include <unistd.h>
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cerrno>
 #include <cmath>
@@ -58,6 +61,7 @@ struct Options {
   std::string vmfb = "build/gemm.vmfb";
   std::string device = "local-task";
   std::string entry = "module.gemm";
+  iree_host_size_t threads = 0;  // 0 = auto: 1 thread if M<512, else 2
   bool print_matrix = false;
 };
 
@@ -82,6 +86,7 @@ void PrintUsage(const char* argv0) {
       << "  --vmfb PATH      Compiled IREE module (default: build/gemm.vmfb)\n"
       << "  --device URI     HAL device URI, or native (default: local-task)\n"
       << "  --entry NAME     VM function name (default: module.gemm)\n"
+      << "  --threads INT    Native worker threads (default: auto)\n"
       << "  --print          Print up to a 6x6 corner of C\n"
       << "  --help           Show this help\n";
 }
@@ -173,7 +178,7 @@ bool ParseOptions(int argc, char** argv, Options* options) {
     } else if (arg == "--m" || arg == "--n" || arg == "--k" ||
                arg == "--warmup" || arg == "--warmup-ms" ||
                arg == "--repeats" || arg == "--vmfb" || arg == "--device" ||
-               arg == "--entry") {
+               arg == "--entry" || arg == "--threads") {
       if (i + 1 >= argc) {
         std::cerr << "Missing value after " << arg << "\n";
         return false;
@@ -197,6 +202,8 @@ bool ParseOptions(int argc, char** argv, Options* options) {
         options->device = value;
       } else if (arg == "--entry") {
         options->entry = value;
+      } else if (arg == "--threads") {
+        if (!ParseNonNegativeSize(value, &options->threads)) return false;
       }
     } else {
       std::cerr << "Unknown option: " << arg << "\n";
@@ -676,12 +683,89 @@ extern "C" {
 void iree_zest_gemm_static_f32(const float* a, size_t a_offset, const float* b,
                                size_t b_offset, const float* c_init,
                                size_t c_init_offset, float* c, size_t c_offset,
-                               int64_t m, int64_t n, int64_t k,
-                               int64_t a_elems);
+                               int64_t m, int64_t n, int64_t k, int64_t a_elems,
+                               int64_t tid, int64_t threads);
 void iree_zest_gemm_beta0_static_f32(const float* a, size_t a_offset,
                                      const float* b, size_t b_offset, float* c,
                                      size_t c_offset, int64_t m, int64_t n,
-                                     int64_t k, int64_t a_elems);
+                                     int64_t k, int64_t a_elems, int64_t tid,
+                                     int64_t threads);
+}
+
+struct NativeJob {
+  const float* a;
+  const float* b;
+  const float* c_init;
+  float* c;
+  int64_t m;
+  int64_t n;
+  int64_t k;
+  int64_t a_elems;
+  int64_t tid;
+  int64_t threads;
+  bool beta0;
+};
+
+void RunNativeJob(const NativeJob& job) {
+  if (job.beta0) {
+    iree_zest_gemm_beta0_static_f32(job.a, 0, job.b, 0, job.c, 0, job.m, job.n,
+                                    job.k, job.a_elems, job.tid, job.threads);
+  } else {
+    iree_zest_gemm_static_f32(job.a, 0, job.b, 0, job.c_init, 0, job.c, 0, job.m,
+                              job.n, job.k, job.a_elems, job.tid, job.threads);
+  }
+}
+
+#if defined(__APPLE__)
+// Observed on this M4 Pro: CPUs 0-3 are E-cores, 4-8 and 9-13 are the two
+// P-core clusters. Each P-cluster shares one SME2 unit.
+int PClusterId(size_t cpu) {
+  if (cpu >= 4 && cpu <= 8) return 0;
+  if (cpu >= 9 && cpu <= 13) return 1;
+  return -1;
+}
+
+size_t CurrentCpu() {
+  size_t cpu = 0;
+  pthread_cpu_number_np(&cpu);
+  return cpu;
+}
+#endif
+
+// THREAD_AFFINITY_POLICY returns KERN_NOT_SUPPORTED on this Apple Silicon
+// host, so the pool probes CPU IDs and keeps one worker on the opposite
+// P-cluster. The selected worker spin-waits; condvar wakeup is ~14 us and
+// is large compared with a 512^3 slice.
+struct ClusterWorker {
+  pthread_t thread{};
+  std::atomic<int> state{0};  // 0 probe, 1 run, 2 exit
+  std::atomic<int> generation{0};
+  std::atomic<int> done{0};
+  std::atomic<size_t> cpu{0};
+  NativeJob job{};
+};
+
+void* ClusterWorkerMain(void* arg) {
+#if defined(__APPLE__)
+  pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+  ClusterWorker* worker = static_cast<ClusterWorker*>(arg);
+  while (worker->state.load(std::memory_order_acquire) == 0) {
+#if defined(__APPLE__)
+    worker->cpu.store(CurrentCpu(), std::memory_order_relaxed);
+#endif
+  }
+  if (worker->state.load(std::memory_order_acquire) != 1) return nullptr;
+  int seen = 0;
+  while (true) {
+    while (worker->generation.load(std::memory_order_acquire) == seen) {
+      if (worker->state.load(std::memory_order_acquire) != 1) return nullptr;
+    }
+    seen = worker->generation.load(std::memory_order_acquire);
+    if (worker->state.load(std::memory_order_acquire) != 1) return nullptr;
+    RunNativeJob(worker->job);
+    worker->done.store(seen, std::memory_order_release);
+  }
 }
 
 iree_status_t RunNative(const Options& options, const std::vector<float>& a,
@@ -696,13 +780,94 @@ iree_status_t RunNative(const Options& options, const std::vector<float>& a,
   const int64_t a_elems = m_pad * k;
   std::vector<float> c = c_init;
 
+  int64_t threads = static_cast<int64_t>(options.threads);
+  if (threads <= 0) {
+    // Two P-clusters means two SME2 units. Extra threads contend for the
+    // same units and do not raise 512^3 throughput.
+    threads = (m >= 512) ? 2 : 1;
+  }
+  if (threads > 8) threads = 8;
+  const int64_t tiles = (m + 31) / 32;
+  if (threads > tiles) threads = tiles;
+  if (threads < 1) threads = 1;
+
+  constexpr int kProbeWorkers = 8;
+  ClusterWorker probes[kProbeWorkers];
+  ClusterWorker* worker = nullptr;
+  bool main_computes = true;
+  ClusterWorker* worker_b = nullptr;
+  if (threads > 1) {
+    for (int i = 0; i < kProbeWorkers; ++i) {
+      pthread_create(&probes[i].thread, nullptr, ClusterWorkerMain, &probes[i]);
+    }
+    int pick = 0;
+    int pick_b = -1;
+#if defined(__APPLE__)
+    usleep(2000);
+    const int main_cluster = PClusterId(CurrentCpu());
+    pick = -1;
+    for (int i = 0; i < kProbeWorkers; ++i) {
+      const int cluster = PClusterId(probes[i].cpu.load());
+      if (cluster < 0) continue;
+      if (main_cluster >= 0 && cluster != main_cluster && pick < 0) pick = i;
+      if (main_cluster < 0) {
+        if (pick < 0) {
+          pick = i;
+        } else if (pick_b < 0 && PClusterId(probes[pick].cpu.load()) != cluster) {
+          pick_b = i;
+        }
+      }
+    }
+    if (pick < 0) pick = 0;
+    if (main_cluster < 0 && pick_b < 0) {
+      pick_b = (pick == 0) ? 1 : 0;
+      main_computes = false;
+    }
+#endif
+    worker = &probes[pick];
+    worker->state.store(1, std::memory_order_release);
+    if (!main_computes) {
+      worker_b = &probes[pick_b];
+      worker_b->state.store(1, std::memory_order_release);
+    }
+    for (int i = 0; i < kProbeWorkers; ++i) {
+      if (i == pick || (!main_computes && i == pick_b)) continue;
+      probes[i].state.store(2, std::memory_order_release);
+    }
+    for (int i = 0; i < kProbeWorkers; ++i) {
+      if (i == pick || (!main_computes && i == pick_b)) continue;
+      pthread_join(probes[i].thread, nullptr);
+    }
+  }
+
   auto run_once = [&]() {
-    if (is_beta0) {
-      iree_zest_gemm_beta0_static_f32(a.data(), 0, b.data(), 0, c.data(), 0, m,
-                                      n, k, a_elems);
-    } else {
-      iree_zest_gemm_static_f32(a.data(), 0, b.data(), 0, c_init.data(), 0,
-                                c.data(), 0, m, n, k, a_elems);
+    NativeJob main_job{a.data(), b.data(), c_init.data(), c.data(),
+                       m,        n,        k,             a_elems,
+                       0,        threads,  is_beta0};
+    if (threads == 1) {
+      RunNativeJob(main_job);
+      return;
+    }
+    worker->job = NativeJob{a.data(), b.data(), c_init.data(), c.data(),
+                            m,        n,        k,             a_elems,
+                            main_computes ? 1 : 0, threads, is_beta0};
+    const int gen = worker->generation.load(std::memory_order_relaxed) + 1;
+    worker->generation.store(gen, std::memory_order_release);
+    if (!main_computes) {
+      worker_b->job = NativeJob{a.data(), b.data(), c_init.data(), c.data(),
+                                m,        n,        k,             a_elems,
+                                1,        threads,  is_beta0};
+      const int gen_b =
+          worker_b->generation.load(std::memory_order_relaxed) + 1;
+      worker_b->generation.store(gen_b, std::memory_order_release);
+      while (worker->done.load(std::memory_order_acquire) != gen) {
+      }
+      while (worker_b->done.load(std::memory_order_acquire) != gen_b) {
+      }
+      return;
+    }
+    RunNativeJob(main_job);
+    while (worker->done.load(std::memory_order_acquire) != gen) {
     }
   };
 
@@ -730,6 +895,14 @@ iree_status_t RunNative(const Options& options, const std::vector<float>& a,
     const auto finish = Clock::now();
     samples.push_back(
         std::chrono::duration<double, std::milli>(finish - start).count());
+  }
+  if (threads > 1) {
+    worker->state.store(2, std::memory_order_release);
+    pthread_join(worker->thread, nullptr);
+    if (worker_b != nullptr) {
+      worker_b->state.store(2, std::memory_order_release);
+      pthread_join(worker_b->thread, nullptr);
+    }
   }
   *actual = std::move(c);
   *out_stats = ComputeStats(std::move(samples));
@@ -840,13 +1013,19 @@ iree_status_t Run(const Options& options) {
             << "  shape        : M=" << options.m << ", N=" << options.n
             << ", K=" << options.k << '\n'
             << "  warmup       : " << options.warmup << '\n'
-            << "  repeats      : " << options.repeats << '\n';
+            << "  repeats      : " << options.repeats << '\n'
+            << "  threads      : " << options.threads
+            << (options.threads == 0 ? " (auto)" : "") << '\n';
   PrintStats(options.device == "native" ? "Zest native invoke"
                                        : "IREE Runtime invoke",
              options, iree_stats);
 #if defined(__APPLE__)
   const BenchStats accel_stats = BenchmarkAccelerate(options, a, b, c_init);
-  PrintStats("Host Accelerate SGEMM (1 thread)", options, accel_stats);
+  const bool accel_single =
+      options.threads == 1 || (options.threads == 0 && options.m < 512);
+  PrintStats(accel_single ? "Host Accelerate SGEMM (1 thread)"
+                          : "Host Accelerate SGEMM",
+             options, accel_stats);
 #endif
   std::cout << "  max abs err  : " << std::scientific << max_abs_error << '\n'
             << "  max rel err  : " << std::scientific << max_rel_error << '\n'
@@ -870,14 +1049,21 @@ int main(int argc, char** argv) {
 #if defined(__APPLE__)
   // Keep benchmark threads on P-cores at full clock frequency.
   pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
-  // Compare against single-thread Accelerate; IREE/Zest path is single-thread.
-  setenv("VECLIB_MAXIMUM_THREADS", "1", 1);
 #endif
   Options options;
   if (!ParseOptions(argc, argv, &options)) {
     PrintUsage(argv[0]);
     return 2;
   }
+#if defined(__APPLE__)
+  // Single-thread runs keep a single-thread Accelerate baseline. Multi-thread
+  // runs leave Accelerate at its default worker count.
+  const bool single_thread =
+      options.threads == 1 || (options.threads == 0 && options.m < 512);
+  if (single_thread) {
+    setenv("VECLIB_MAXIMUM_THREADS", "1", 1);
+  }
+#endif
   if (options.warmup >
       std::numeric_limits<iree_host_size_t>::max() - options.repeats) {
     std::cerr << "warmup + repeats overflows host size type\n";

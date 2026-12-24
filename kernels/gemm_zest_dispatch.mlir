@@ -30,14 +30,34 @@ module attributes {hal.device.targets = [#cpu_target]} {
         %m: index, %n: index, %k: index, %a_elems: index
     ) -> (index, index, index) {
       %c1 = arith.constant 1 : index
-      stream.return %c1, %c1, %c1 : index, index, index
+      %c2 = arith.constant 2 : index
+      %c31 = arith.constant 31 : index
+      %c32 = arith.constant 32 : index
+      %c512 = arith.constant 512 : index
+      %m_pad = arith.addi %m, %c31 : index
+      %tiles = arith.divui %m_pad, %c32 : index
+      %is_mt = arith.cmpi uge, %m, %c512 : index
+      %max_threads = arith.select %is_mt, %c2, %c1 : index
+      %threads = arith.minui %tiles, %max_threads : index
+      %wg = arith.maxui %threads, %c1 : index
+      stream.return %wg, %c1, %c1 : index, index, index
     }
 
     stream.executable.export public @zest_gemm_beta0_static workgroups(
         %m: index, %n: index, %k: index, %a_elems: index
     ) -> (index, index, index) {
       %c1 = arith.constant 1 : index
-      stream.return %c1, %c1, %c1 : index, index, index
+      %c2 = arith.constant 2 : index
+      %c31 = arith.constant 31 : index
+      %c32 = arith.constant 32 : index
+      %c512 = arith.constant 512 : index
+      %m_pad = arith.addi %m, %c31 : index
+      %tiles = arith.divui %m_pad, %c32 : index
+      %is_mt = arith.cmpi uge, %m, %c512 : index
+      %max_threads = arith.select %is_mt, %c2, %c1 : index
+      %threads = arith.minui %tiles, %max_threads : index
+      %wg = arith.maxui %threads, %c1 : index
+      stream.return %wg, %c1, %c1 : index, index, index
     }
 
     builtin.module {
@@ -46,7 +66,8 @@ module attributes {hal.device.targets = [#cpu_target]} {
           %b: memref<f32>, %b_offset: index,
           %c_init: memref<f32>, %c_init_offset: index,
           %c: memref<f32>, %c_offset: index,
-          %m: i64, %n: i64, %k: i64, %a_elems: i64) attributes {
+          %m: i64, %n: i64, %k: i64, %a_elems: i64,
+          %tid: i64, %threads: i64) attributes {
         hal.import.static,
         llvm.bareptr = true
       }
@@ -55,7 +76,8 @@ module attributes {hal.device.targets = [#cpu_target]} {
           %a: memref<f32>, %a_offset: index,
           %b: memref<f32>, %b_offset: index,
           %c: memref<f32>, %c_offset: index,
-          %m: i64, %n: i64, %k: i64, %a_elems: i64) attributes {
+          %m: i64, %n: i64, %k: i64, %a_elems: i64,
+          %tid: i64, %threads: i64) attributes {
         hal.import.static,
         llvm.bareptr = true
       }
@@ -92,12 +114,16 @@ module attributes {hal.device.targets = [#cpu_target]} {
         %n_i64 = arith.index_cast %n : index to i64
         %k_i64 = arith.index_cast %k : index to i64
         %a_elems_i64 = arith.index_cast %a_elems : index to i64
+        %tid = stream.dispatch.workgroup.id[0] : index
+        %threads = stream.dispatch.workgroup.count[0] : index
+        %tid_i64 = arith.index_cast %tid : index to i64
+        %threads_i64 = arith.index_cast %threads : index to i64
         func.call @iree_zest_gemm_static_f32(
             %a_base, %a_offset, %b_base, %b_offset,
             %ci_base, %ci_offset, %c_base, %c_offset,
-            %m_i64, %n_i64, %k_i64, %a_elems_i64)
+            %m_i64, %n_i64, %k_i64, %a_elems_i64, %tid_i64, %threads_i64)
             : (memref<f32>, index, memref<f32>, index, memref<f32>, index,
-               memref<f32>, index, i64, i64, i64, i64) -> ()
+               memref<f32>, index, i64, i64, i64, i64, i64, i64) -> ()
         return
       }
 
@@ -128,11 +154,15 @@ module attributes {hal.device.targets = [#cpu_target]} {
         %n_i64 = arith.index_cast %n : index to i64
         %k_i64 = arith.index_cast %k : index to i64
         %a_elems_i64 = arith.index_cast %a_elems : index to i64
+        %tid = stream.dispatch.workgroup.id[0] : index
+        %threads = stream.dispatch.workgroup.count[0] : index
+        %tid_i64 = arith.index_cast %tid : index to i64
+        %threads_i64 = arith.index_cast %threads : index to i64
         func.call @iree_zest_gemm_beta0_static_f32(
             %a_base, %a_offset, %b_base, %b_offset, %c_base, %c_offset,
-            %m_i64, %n_i64, %k_i64, %a_elems_i64)
+            %m_i64, %n_i64, %k_i64, %a_elems_i64, %tid_i64, %threads_i64)
             : (memref<f32>, index, memref<f32>, index, memref<f32>, index,
-               i64, i64, i64, i64) -> ()
+               i64, i64, i64, i64, i64, i64) -> ()
         return
       }
     }

@@ -97,6 +97,20 @@ VMFB：`build/gemm_zest.vmfb`（`scripts/compile_zest.sh`，带 `+reserve-x18` �
 | 1024×1024×1024 | `module.gemm_beta0` | 1173.67 µs | 1273.96 µs | **1829.7** | 1685.7 | PASS |
 | 1024×1024×1024 | `module.gemm` | 1253.65 µs | 1278.08 µs | **1713.0** | 1680.2 | PASS |
 
+### 2.5 多线程（kernel 源码不改，按 M 切行）
+
+Zest pack/gemm 核不改。shim 为每个 worker 准备独立 packed-LHS，RHS 只 pack 一次。`--threads 0` 为自动：`M<512` 单线程，`M>=512` 用 2 线程，对应两个 P 簇上的两颗 SME2。
+
+先前 512³ 更慢，是因为自动档开了 8 线程，而且两个计算线程经常落在同一个 P 簇上。同簇线程共用一颗 SME2，512³ 的 2 线程会停在约 157 µs，接近单线程。本机 `THREAD_AFFINITY_POLICY` 返回 `KERN_NOT_SUPPORTED`，所以 native 路径改为探测 CPU 编号：CPU 4–8 与 9–13 是两个 P 簇，选出对侧簇上的 worker，并用 spin-wait 复用这两个线程。
+
+| 形状 | 入口 | native median | Accelerate median | native GFLOP/s | Accelerate GFLOP/s | validation |
+|---|---|---:|---:|---:|---:|---|
+| 256×256×256 | `module.gemm_beta0` | 18.21 µs | 19.15 µs | **1842.7** | 1752.6（单线程） | PASS |
+| 512×512×512 | `module.gemm_beta0` | 84.29 µs | 104.08 µs | **3184.6** | 2579.0 | PASS |
+| 512×512×512 | `module.gemm` | 86.44 µs | 104.06 µs | **3105.5** | 2579.6 | PASS |
+| 1024×1024×1024 | `module.gemm_beta0` | 587.69 µs | 707.31 µs | **3654.1** | 3036.1 | PASS |
+| 1024×1024×1024 | `module.gemm` | 596.33 µs | 704.12 µs | **3601.1** | 3049.9 | PASS |
+
 ---
 
 ## 3. 边界与非对齐形状正确性（`local-sync`）
@@ -131,4 +145,7 @@ cmake --build build -j10
 ./build/gemm_cli --device native --entry module.gemm_beta0 --m 256 --n 256 --k 256 --warmup-ms 200 --repeats 400
 ./build/gemm_cli --device native --entry module.gemm_beta0 --m 512 --n 512 --k 512 --warmup-ms 200 --repeats 100
 ./build/gemm_cli --device native --entry module.gemm_beta0 --m 1024 --n 1024 --k 1024 --warmup-ms 200 --repeats 30
+
+# Native 多线程：默认 auto；也可用 --threads 2 / 8
+./build/gemm_cli --device native --entry module.gemm_beta0 --m 1024 --n 1024 --k 1024 --warmup-ms 200 --repeats 20
 ```
