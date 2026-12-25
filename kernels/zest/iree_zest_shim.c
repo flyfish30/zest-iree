@@ -3,20 +3,12 @@
 // slice. Multi-thread GEMM splits M, gives each worker its own packed-LHS
 // scratch, and shares one packed-RHS cache.
 
-typedef unsigned long size_t;
-typedef unsigned char uint8_t;
-typedef long long int64_t;
-
-void pack_lhs(int64_t elem, int64_t order, uint8_t* src, int64_t src_stride,
-              uint8_t* dst, int64_t rows, int64_t k);
-void pack_rhs(int64_t elem, int64_t elem_bias, int64_t order, uint8_t* src,
-              int64_t src_stride, uint8_t* bias, uint8_t* dst, int64_t cols,
-              int64_t k);
-void gemm_sme_packed(int64_t elem_a, int64_t elem_b, int64_t elem_c,
-                     int64_t dst_pack, int64_t bias_mode, int64_t has_clamp,
-                     uint8_t* a_packed, uint8_t* b_packed, uint8_t* bias,
-                     uint8_t* c, int64_t c_stride_row, int64_t m, int64_t n,
-                     int64_t k, uint8_t* clamp_bounds);
+#include "pack_sme_f32_api.h"
+// Current zestc writes the same include guard into every kernel header.
+#ifdef ZEST_KERNEL_API_H
+#undef ZEST_KERNEL_API_H
+#endif
+#include "gemm_sme_packed_f32_api.h"
 
 #define ZEST_MAX_THREADS 8
 #define ZEST_STATIC_SCRATCH_FLOATS (8 * 1024 * 1024 + 4096)
@@ -62,8 +54,9 @@ static void ensure_rhs_packed(const float* b_ptr, uint8_t* b_bytes, int64_t n,
     int expected = state;
     if (__atomic_compare_exchange_n(&g_zest_b_state, &expected, 1, 0,
                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-      pack_rhs(5, -1, 0, b_bytes, n * 4, (uint8_t*)g_zest_b_packed,
-               (uint8_t*)g_zest_b_packed, n, k);
+      pack_rhs(ZEST_ELEM_F32, ZEST_ELEM_BIAS_NONE, ZEST_RHS_ORDER_KXN, b_bytes,
+               n * 4, (uint8_t*)g_zest_b_packed, (uint8_t*)g_zest_b_packed, n,
+               k);
       g_zest_b_ptr = b_ptr;
       g_zest_b_n = n;
       g_zest_b_k = k;
@@ -94,16 +87,19 @@ static void run_slice(const float* __restrict a, size_t a_offset,
   uint8_t* a_pk = (uint8_t*)g_zest_lhs[tid];
   uint8_t* b_pk = (uint8_t*)g_zest_b_packed;
 
-  pack_lhs(5, 0, (uint8_t*)a_ptr, k * 4, a_pk, m_slice, k);
+  pack_lhs(ZEST_ELEM_F32, ZEST_LHS_ORDER_MXK, (uint8_t*)a_ptr, k * 4, a_pk,
+           m_slice, k);
   ensure_rhs_packed(b_ptr, (uint8_t*)b_ptr, n, k);
 
   if (add_c_init) {
     uint8_t* ci_bytes =
         (uint8_t*)(c_init + c_init_offset + (size_t)m0 * (size_t)n);
-    gemm_sme_packed(5, 5, 5, 0, 6, 0, a_pk, b_pk, ci_bytes, (uint8_t*)c_ptr,
-                    n * 4, m_slice, n, k, (uint8_t*)c_ptr);
+    gemm_sme_packed_add_c_f32(a_pk, b_pk, ci_bytes, (uint8_t*)c_ptr, n * 4,
+                              m_slice, n, k);
   } else {
-    gemm_sme_packed(5, 5, 5, 0, 0, 0, a_pk, b_pk, (uint8_t*)c_ptr,
+    gemm_sme_packed(ZEST_ELEM_F32, ZEST_ELEM_F32, ZEST_ELEM_F32,
+                    ZEST_DST_LAYOUT_ROW_MAJOR, ZEST_BIAS_MODE_NONE,
+                    ZEST_CLAMP_OFF, a_pk, b_pk, (uint8_t*)c_ptr,
                     (uint8_t*)c_ptr, n * 4, m_slice, n, k, (uint8_t*)c_ptr);
   }
 }
@@ -143,10 +139,10 @@ void iree_zest_gemm_dyn_f32(const float* __restrict a, size_t a_offset,
   uint8_t* b_pk = (uint8_t*)(sc + a_elems);
   uint8_t* c_bytes = (uint8_t*)(c + c_offset);
 
-  pack_lhs(5, 0, a_bytes, k * 4, a_pk, m, k);
-  pack_rhs(5, -1, 0, b_bytes, n * 4, b_pk, b_pk, n, k);
-  gemm_sme_packed(5, 5, 5, 0, 6, 0, a_pk, b_pk, c_bytes, c_bytes, n * 4, m, n,
-                  k, c_bytes);
+  pack_lhs(ZEST_ELEM_F32, ZEST_LHS_ORDER_MXK, a_bytes, k * 4, a_pk, m, k);
+  pack_rhs(ZEST_ELEM_F32, ZEST_ELEM_BIAS_NONE, ZEST_RHS_ORDER_KXN, b_bytes,
+           n * 4, b_pk, b_pk, n, k);
+  gemm_sme_packed_add_c_f32(a_pk, b_pk, c_bytes, c_bytes, n * 4, m, n, k);
 }
 
 void iree_zest_gemm_beta0_dyn_f32(const float* __restrict a, size_t a_offset,
@@ -162,8 +158,10 @@ void iree_zest_gemm_beta0_dyn_f32(const float* __restrict a, size_t a_offset,
   uint8_t* b_pk = (uint8_t*)(sc + a_elems);
   uint8_t* c_bytes = (uint8_t*)(c + c_offset);
 
-  pack_lhs(5, 0, a_bytes, k * 4, a_pk, m, k);
-  pack_rhs(5, -1, 0, b_bytes, n * 4, b_pk, b_pk, n, k);
-  gemm_sme_packed(5, 5, 5, 0, 0, 0, a_pk, b_pk, c_bytes, c_bytes, n * 4, m, n,
-                  k, c_bytes);
+  pack_lhs(ZEST_ELEM_F32, ZEST_LHS_ORDER_MXK, a_bytes, k * 4, a_pk, m, k);
+  pack_rhs(ZEST_ELEM_F32, ZEST_ELEM_BIAS_NONE, ZEST_RHS_ORDER_KXN, b_bytes,
+           n * 4, b_pk, b_pk, n, k);
+  gemm_sme_packed(ZEST_ELEM_F32, ZEST_ELEM_F32, ZEST_ELEM_F32,
+                  ZEST_DST_LAYOUT_ROW_MAJOR, ZEST_BIAS_MODE_NONE, ZEST_CLAMP_OFF,
+                  a_pk, b_pk, c_bytes, c_bytes, n * 4, m, n, k, c_bytes);
 }

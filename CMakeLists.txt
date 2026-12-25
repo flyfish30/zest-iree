@@ -66,22 +66,24 @@ if(APPLE)
     file(MAKE_DIRECTORY "${ZEST_HOST_DIR}")
     set(ZEST_HOST_PACK_O "${ZEST_HOST_DIR}/pack_sme_f32.o")
     set(ZEST_HOST_GEMM_O "${ZEST_HOST_DIR}/gemm_sme_packed_f32.o")
+    set(ZEST_HOST_PACK_H "${ZEST_HOST_DIR}/pack_sme_f32_api.h")
+    set(ZEST_HOST_GEMM_H "${ZEST_HOST_DIR}/gemm_sme_packed_f32_api.h")
     set(ZEST_HOST_SHIM_O "${ZEST_HOST_DIR}/iree_zest_shim.o")
     set(ZEST_HOST_ABI_O "${ZEST_HOST_DIR}/sme_abi.o")
     add_custom_command(
-      OUTPUT "${ZEST_HOST_PACK_O}"
+      OUTPUT "${ZEST_HOST_PACK_O}" "${ZEST_HOST_PACK_H}"
       COMMAND "${ZESTC}" compile --mode=ezig
               --target aarch64-macos --cpu apple-m4 --features +sme2,+reserve-x18
-              --lib-dir "${ZEST_ROOT}/lib" -O3 --no-emit-api
+              --lib-dir "${ZEST_ROOT}/lib" -O3 --no-emit-api --emit-c-header
               -o "${ZEST_HOST_PACK_O}"
               "${CMAKE_SOURCE_DIR}/kernels/zest/pack_sme_f32.zig"
       DEPENDS "${CMAKE_SOURCE_DIR}/kernels/zest/pack_sme_f32.zig" "${ZESTC}"
       VERBATIM)
     add_custom_command(
-      OUTPUT "${ZEST_HOST_GEMM_O}"
+      OUTPUT "${ZEST_HOST_GEMM_O}" "${ZEST_HOST_GEMM_H}"
       COMMAND "${ZESTC}" compile --mode=ezig
               --target aarch64-macos --cpu apple-m4 --features +sme2,+reserve-x18
-              --lib-dir "${ZEST_ROOT}/lib" -O3 --no-emit-api
+              --lib-dir "${ZEST_ROOT}/lib" -O3 --no-emit-api --emit-c-header
               -o "${ZEST_HOST_GEMM_O}"
               "${CMAKE_SOURCE_DIR}/kernels/zest/gemm_sme_packed_f32.zig"
       DEPENDS "${CMAKE_SOURCE_DIR}/kernels/zest/gemm_sme_packed_f32.zig" "${ZESTC}"
@@ -89,9 +91,14 @@ if(APPLE)
     add_custom_command(
       OUTPUT "${ZEST_HOST_SHIM_O}"
       COMMAND /usr/bin/clang -O3 -mcpu=apple-m4 -ffixed-x18
+              -I "${ZEST_HOST_DIR}"
+              -I "${ZEST_ROOT}/zig-out/include"
               -c "${CMAKE_SOURCE_DIR}/kernels/zest/iree_zest_shim.c"
               -o "${ZEST_HOST_SHIM_O}"
       DEPENDS "${CMAKE_SOURCE_DIR}/kernels/zest/iree_zest_shim.c"
+              "${ZEST_HOST_PACK_H}"
+              "${ZEST_HOST_GEMM_H}"
+              "${ZEST_ROOT}/zig-out/include/zest.h"
       VERBATIM)
     add_custom_command(
       OUTPUT "${ZEST_HOST_ABI_O}"

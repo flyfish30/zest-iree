@@ -1,13 +1,12 @@
 // f32-only SME2 pack kernels for IREE custom dispatch.
-// C ABI matches kernels/pack_sme.zig, but only elem=5 (f32) is implemented.
-// 32-bit pack paths use [*]u32, matching the original width-shared layout.
+// C ABI matches kernels/pack_sme.zig: enum parameters are enum(i32).
+// Only Elem.f32 and headerless RHS are implemented.
 
 const std = @import("std");
 const vec = std.vec;
 const layout = std.layout;
 const tile = std.tile;
-
-const f32_elem: i64 = 5;
+const abi = std.abi;
 
 fn packStepContigF32(
     src: [*]u8,
@@ -50,19 +49,29 @@ inline fn packStripContigF32(
     }
 }
 
-// `order` 0: A is M×K. `order` 1: A is K×M.
-export fn pack_lhs(elem: i64, order: i64, src: [*]u8, src_stride: i64, dst: [*]u8, rows: i64, k: i64) void {
-    if (elem != f32_elem) return;
-    if (order == 0) packStepContigF32(src, src_stride, dst, rows, k);
-    if (order == 1) packStripContigF32(src, src_stride, dst, rows, k);
+// `.m_by_k`: A is M×K. `.k_by_m`: A is K×M.
+export fn pack_lhs(
+    elem: abi.Elem,
+    order: abi.LhsOrder,
+    src: [*]u8,
+    src_stride: i64,
+    dst: [*]u8,
+    rows: i64,
+    k: i64,
+) void {
+    if (elem != .f32) return;
+    switch (order) {
+        .m_by_k => packStepContigF32(src, src_stride, dst, rows, k),
+        .k_by_m => packStripContigF32(src, src_stride, dst, rows, k),
+    }
 }
 
-// `order` 0: B is K×N. `order` 1: B is N×K.
-// First-stage IREE path uses headerless RHS (`elem_bias == -1`).
+// `.k_by_n`: B is K×N. `.n_by_k`: B is N×K.
+// IREE path uses headerless RHS (`elem_bias == .none`).
 export fn pack_rhs(
-    elem: i64,
-    elem_bias: i64,
-    order: i64,
+    elem: abi.Elem,
+    elem_bias: abi.ElemBias,
+    order: abi.RhsOrder,
     src: [*]u8,
     src_stride: i64,
     bias: [*]u8,
@@ -71,8 +80,10 @@ export fn pack_rhs(
     k: i64,
 ) void {
     _ = bias;
-    if (elem != f32_elem) return;
-    if (elem_bias != -1) return;
-    if (order == 0) packStripContigF32(src, src_stride, dst, cols, k);
-    if (order == 1) packStepContigF32(src, src_stride, dst, cols, k);
+    if (elem != .f32) return;
+    if (elem_bias != .none) return;
+    switch (order) {
+        .k_by_n => packStripContigF32(src, src_stride, dst, cols, k),
+        .n_by_k => packStepContigF32(src, src_stride, dst, cols, k),
+    }
 }

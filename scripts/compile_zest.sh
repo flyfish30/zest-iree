@@ -26,22 +26,37 @@ mkdir -p "${OUT_DIR}"
 
 "${ZESTC}" compile --mode=ezig \
   --target aarch64-linux-musl --cpu apple-m4 --features +sme2,+reserve-x18 \
-  --lib-dir "${ZEST_ROOT}/lib" -O3 --no-emit-api --emit-opt-ll \
+  --lib-dir "${ZEST_ROOT}/lib" -O3 --no-emit-api --emit-c-header --emit-opt-ll \
   -o "${OUT_DIR}/pack_sme_f32.o" \
   "${ROOT_DIR}/kernels/zest/pack_sme_f32.zig"
 
 "${ZESTC}" compile --mode=ezig \
   --target aarch64-linux-musl --cpu apple-m4 --features +sme2,+reserve-x18 \
-  --lib-dir "${ZEST_ROOT}/lib" -O3 --no-emit-api --emit-opt-ll \
+  --lib-dir "${ZEST_ROOT}/lib" -O3 --no-emit-api --emit-c-header --emit-opt-ll \
   -o "${OUT_DIR}/gemm_sme_packed_f32.o" \
   "${ROOT_DIR}/kernels/zest/gemm_sme_packed_f32.zig"
 
-CLANG_BIN="${CLANG:-clang}"
-"${CLANG_BIN}" -target aarch64-none-elf -mcpu=apple-m4 \
+# Kernel API headers include zest.h, which needs stdint/stddef/stdbool.
+# Apple clang provides those headers for the freestanding ELF shim.
+SHIM_CLANG="${SHIM_CLANG:-/usr/bin/clang}"
+ZEST_INCLUDE="${ZEST_INCLUDE:-${ZEST_ROOT}/zig-out/include}"
+if [[ ! -f "${OUT_DIR}/pack_sme_f32_api.h" || ! -f "${OUT_DIR}/gemm_sme_packed_f32_api.h" ]]; then
+  echo "error: kernel API headers were not generated in ${OUT_DIR}" >&2
+  exit 1
+fi
+if [[ ! -f "${ZEST_INCLUDE}/zest.h" ]]; then
+  echo "error: zest.h not found: ${ZEST_INCLUDE}/zest.h" >&2
+  exit 1
+fi
+"${SHIM_CLANG}" -target aarch64-none-elf -mcpu=apple-m4 \
   -ffreestanding -fvisibility=hidden -fno-plt \
   -fno-stack-protector -ffixed-x18 -O3 \
+  -I "${OUT_DIR}" \
+  -I "${ZEST_INCLUDE}" \
   -c "${ROOT_DIR}/kernels/zest/iree_zest_shim.c" \
   -o "${OUT_DIR}/iree_zest_shim.o"
+
+CLANG_BIN="${CLANG:-clang}"
 
 "${CLANG_BIN}" -target aarch64-none-elf -ffreestanding \
   -c "${ZEST_ROOT}/src/runtime/aarch64/sme_abi.S" \

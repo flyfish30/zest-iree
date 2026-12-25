@@ -421,8 +421,8 @@ IREE 的 dispatch 函数带着 HAL 接口：constant load、binding subspan、wo
 
 | 文件 | 作用 |
 |---|---|
-| `kernels/zest/pack_sme_f32.zig` | f32-only `pack_lhs` / `pack_rhs`，C ABI 与 Zest 原核一致 |
-| `kernels/zest/gemm_sme_packed_f32.zig` | f32-only SME2 GEMM；`bias_mode=0` 清零 ZA，`bias_mode=6` 从 `C_init` 装入 ZA |
+| `kernels/zest/pack_sme_f32.zig` | f32-only `pack_lhs` / `pack_rhs`，C ABI 与 Zest 原核一致，枚举参数为 `enum(i32)` |
+| `kernels/zest/gemm_sme_packed_f32.zig` | f32-only SME2 GEMM；`BiasMode.none` 清零 ZA。`C_init` 走单独的 `gemm_sme_packed_add_c_f32`，避免向官方 `BiasMode` 传入越界判别值 |
 | `kernels/zest/iree_zest_shim.c` | 一次调用内完成 pack + GEMM；静态 scratch；packed RHS cache |
 | `kernels/gemm_zest_dispatch.mlir` | IREE custom dispatch；`@gemm` 与 `@gemm_beta0` |
 | `scripts/compile_zest.sh` | 生成 ELF 对象、`build/gemm_zest.vmfb`、`build/gemm_zest_inline.vmfb` |

@@ -1,11 +1,13 @@
 // f32-only SME2 packed GEMM for IREE custom dispatch.
-// Supports both overwrite (beta=0, bias_mode=0) and in-place accumulate
-// (C += A * B, beta=1, bias_mode=6) directly in ZA tiles.
+// C ABI matches kernels/gemm_sme_packed.zig: enum parameters are enum(i32).
+// Official BiasMode has no C_init matrix mode, so accumulate stays on a
+// separate export instead of passing an out-of-range bias_mode.
 
 const std = @import("std");
 const vec = std.vec;
 const layout = std.layout;
 const tile = std.tile;
+const abi = std.abi;
 
 fn gemmSmePackedF32(
     comptime accumulate: bool,
@@ -74,12 +76,12 @@ fn gemmSmePackedF32AddC(
 }
 
 export fn gemm_sme_packed(
-    elem_a: i64,
-    elem_b: i64,
-    elem_c: i64,
-    dst_pack: i64,
-    bias_mode: i64,
-    has_clamp: i64,
+    elem_a: abi.Elem,
+    elem_b: abi.Elem,
+    elem_c: abi.Elem,
+    dst_pack: abi.DstLayout,
+    bias_mode: abi.BiasMode,
+    has_clamp: abi.Clamp,
     a_packed: [*]u8,
     b_packed: [*]u8,
     bias: [*]u8,
@@ -92,12 +94,23 @@ export fn gemm_sme_packed(
 ) void {
     _ = bias;
     _ = clamp_bounds;
-    if (elem_a != 5 or elem_b != 5 or elem_c != 5) return;
-    if (dst_pack != 0 or has_clamp != 0) return;
-    if (bias_mode == 0) {
-        gemmSmePackedF32(false, a_packed, b_packed, c, c_stride_row / 4, m, n, k);
-    } else if (bias_mode == 6) {
-        gemmSmePackedF32AddC(a_packed, b_packed, bias, c, c_stride_row / 4, m, n,
-            k);
-    }
+    if (elem_a != .f32 or elem_b != .f32 or elem_c != .f32) return;
+    if (dst_pack != .row_major or has_clamp != .off) return;
+    if (bias_mode != .none) return;
+    gemmSmePackedF32(false, a_packed, b_packed, c, c_stride_row / 4, m, n, k);
+}
+
+// Local entry for C = A*B + C_init. Kept off the official BiasMode enum so
+// callers never pass an out-of-range discriminant into gemm_sme_packed.
+export fn gemm_sme_packed_add_c_f32(
+    a_packed: [*]u8,
+    b_packed: [*]u8,
+    c_init: [*]u8,
+    c: [*]u8,
+    c_stride_row: i64,
+    m: i64,
+    n: i64,
+    k: i64,
+) void {
+    gemmSmePackedF32AddC(a_packed, b_packed, c_init, c, c_stride_row / 4, m, n, k);
 }

@@ -84,7 +84,7 @@ VMFB：`build/gemm_zest.vmfb`（`scripts/compile_zest.sh`，带 `+reserve-x18` �
 
 1. CMake 把 Zest kernel 编成 Mach-O，链进 `gemm_cli`；`--device native` 直接调用 `iree_zest_gemm_*_static_f32`。
 2. shim 按 `B` 指针与 `(N, K)` 缓存 packed RHS。同一 `B` 的重复 GEMM 只做 `pack_lhs + gemm`。
-3. `bias_mode = 6` 从 `C_init` 装入 ZA，写出 `C = A*B + C_init`，去掉标量 epilogue。
+3. `C_init` 由 `gemm_sme_packed_add_c_f32` 装入 ZA，写出 `C = A*B + C_init`。官方 `gemm_sme_packed` 只走 `BiasMode.none`。
 
 | 形状 | 入口 | native median | 单线程 Accelerate median | native GFLOP/s | Accelerate GFLOP/s | validation |
 |---|---|---:|---:|---:|---:|---|
