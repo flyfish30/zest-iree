@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-本仓库是独立的 IREE 命令行示例工程，用来编译 MLIR GEMM、用 Runtime C API 执行 VMFB，并校验正确性与粗略性能。
+本仓库 `zest-iree` 用来把 Zest 和 IREE 集成起来：IREE 通过 ukernel 调用 `zestc` 生成的 LLVM bitcode，并保留 GEMM 正确性与粗略性能校验。
 
 ## 依赖
 

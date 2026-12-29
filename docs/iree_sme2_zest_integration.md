@@ -1,7 +1,7 @@
 # IREE SME2 GEMM 性能缺口与 Zest 接入方案
 
 日期：2026-12-24  
-范围：本仓库 `iree_cli_sample` 在 Apple M4 Pro 上的 f32 GEMM，以及把 Zest（`~/myproject/Zig/zig-sme-dsl`）产出的对象文件接入 IREE / 宿主直调的路径。  
+范围：本仓库 `zest-iree` 在 Apple M4 Pro 上的 f32 GEMM，以及把 Zest（`~/myproject/Zig/zig-sme-dsl`）产出的 LLVM bitcode 以 ukernel 方式接入 IREE 的路径。
 本机对照：IREE 源码 `/Users/liuchangsheng/myproject/llm-infra/iree`，编译器 `/usr/local/bin/iree-compile`。  
 实测表：[`docs/gemm_benchmark.md`](gemm_benchmark.md)。
 
@@ -349,7 +349,7 @@ Zest 函数属性已经具备接入所需信息。本机 `gemm_sme_packed_musl.o
 
 **第一阶段：整颗算子外挂（已落地）**
 
-目标：在 `iree_cli_sample` 里跑通 Zest GEMM，并在单线程口径上超过 Accelerate。
+目标：在 `zest-iree` 里跑通 Zest GEMM，并在单线程口径上超过 Accelerate。
 
 约束：
 
@@ -647,13 +647,13 @@ ACC: [inner_acc]   （连续内存，语义为 acc += lhs * rhs）
 
 关于 `linalg.pack`：
 - **RHS（常量权重）**：`inner_tiled` 路径下由 IREE 在编译期常量折叠，运行时零开销。
-- **LHS（动态激活）**：先用 IREE 默认 `linalg.pack` 跑通端到端正确性；随后再将 Zest `pack_lhs`（`.strip = 2*vl` 版本）以 bitcode ukernel 接入，消除 SME-only 目标上的标量 pack 瓶颈。
+- **LHS / 动态 RHS**：f32、inner tile `[32, 1]` 的 pack 已改由 Zest bitcode ukernel `iree_uk_pack_lhs_arm_sme2_p2vlx1_f32` 与 `iree_uk_pack_rhs_arm_sme2_p2vlx1_f32` 执行，布局为 `.strip = 2*vl`。
 
 #### 4.8.6 分阶段实施顺序
 
 1. **阶段 1（Zest 侧独立验证）**：放开 `tile.mopa` `.strip = 2*vl`，实现 IREE ukernel 生成模板并产出 `iree_uk_mma_arm_sme2_fmopa_32x32x1_f32_f32.aarch64_sme2.bc`；用独立 C 单测按 `iree_uk_mma_*` 精确 ABI 验证正确性与单核 GFLOP/s。
 2. **阶段 2（IREE 侧端到端闭环）**：在本地 IREE 分支完成上述 4 处改动并接入 Zest `.bc`；直接编译标准 `kernels/gemm_linalg_matmul.mlir`，验证 `48×80×100`、`256³`、`512³`、`1024³` 正确性，确认 `.optimized.ll` / `.s` 中保留 `aarch64_new_za` 且发出 `fmopa`。
-3. **阶段 3（性能与类型扩展）**：补齐动态 LHS `linalg.pack` 的 SME2 bitcode ukernel；用同一模板扩展 `bf16` / `f16` / `i8`；待上游修完 `CPUEncodingExternalModels.cpp:1826` 后，将静态 `vlen` 升级为运行期 scalable `2VL×2VL`。
+3. **阶段 3（pack ukernel）**：f32 的 LHS/RHS `linalg.pack` 已接入 Zest 2VL bitcode ukernel，覆盖 IREE 需要的 `2vl x 2vl` 布局。`bf16` / `f16` / `i8` 以及运行期 scalable `2VL×2VL` 仍待后续扩展。
 
 #### 4.8.7 明确不做的事
 

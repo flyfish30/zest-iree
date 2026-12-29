@@ -1,6 +1,6 @@
-# IREE GEMM CLI 示例工程
+# zest-iree
 
-这是一个独立的 IREE CPU GEMM 示例工程，目标是走通以下完整链路：
+本仓库把 Zest 和 IREE 集成起来。IREE 通过 ukernel 调用 `zestc` 生成的 LLVM bitcode，并保留 GEMM 编译、Runtime 执行、正确性校验和粗略性能对比：
 
 ```text
 MLIR kernel
