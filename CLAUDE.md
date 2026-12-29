@@ -15,6 +15,8 @@
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j10
+# 生成 SME2 .bc 并拷贝到 ../iree/compiler/plugins/target/LLVMCPU/builtins/ukernel/
+cmake --build build --target zest_iree_ukernel_bc -j10
 ./scripts/compile.sh
 ./scripts/run_demo.sh
 ```

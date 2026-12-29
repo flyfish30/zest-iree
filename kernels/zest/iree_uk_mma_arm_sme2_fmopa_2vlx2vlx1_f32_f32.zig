@@ -5,6 +5,7 @@
 // All offsets are in element units. ACC is contiguous row-major (2*vl x 2*vl)
 // per (m, n) intrinsic fragment, and LHS/RHS use KleidiAI p2vlxW (strip = 2*vl)
 // packed layout matching IREE DataTiledMMAAttr default inner-tile layout.
+// The tile extent is runtime SVL-dependent: VL = lanes(f32), tile = 2*VL.
 
 const std = @import("std");
 const vec = std.vec;
@@ -91,7 +92,7 @@ fn ireeMmaSme2Impl(
     }
 }
 
-export fn iree_uk_mma_arm_sme2_fmopa_32x32x1_f32_f32(
+export fn iree_uk_mma_arm_sme2_fmopa_2vlx2vlx1_f32_f32(
     lhs_base: [*]u8,
     lhs_offset: i64,
     rhs_base: [*]u8,

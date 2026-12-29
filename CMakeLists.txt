@@ -116,15 +116,19 @@ if(APPLE)
 
     # Standalone C tests + IREE bitcode artifacts for Zest SME2 ukernels.
     set(ZEST_IREE_KERNEL_DIR "${CMAKE_SOURCE_DIR}/kernels/zest")
-    set(ZEST_IREE_UK_SRC "${ZEST_IREE_KERNEL_DIR}/iree_uk_mma_arm_sme2_fmopa_32x32x1_f32_f32.zig")
+    set(ZEST_IREE_UK_SRC "${ZEST_IREE_KERNEL_DIR}/iree_uk_mma_arm_sme2_fmopa_2vlx2vlx1_f32_f32.zig")
     set(ZEST_IREE_PACK_LHS_SRC "${ZEST_IREE_KERNEL_DIR}/iree_uk_pack_lhs_arm_sme2_p2vlx1_f32.zig")
     set(ZEST_IREE_PACK_RHS_SRC "${ZEST_IREE_KERNEL_DIR}/iree_uk_pack_rhs_arm_sme2_p2vlx1_f32.zig")
+    set(IREE_SOURCE_DIR "${CMAKE_SOURCE_DIR}/../iree" CACHE PATH
+        "IREE source tree that embeds the Zest SME2 ukernel bitcode")
+    set(IREE_UKERNEL_DIR
+        "${IREE_SOURCE_DIR}/compiler/plugins/target/LLVMCPU/builtins/ukernel")
     if(EXISTS "${ZEST_IREE_UK_SRC}")
       set(ZEST_IREE_DIR "${CMAKE_BINARY_DIR}/zest_iree")
       file(MAKE_DIRECTORY "${ZEST_IREE_DIR}")
-      set(ZEST_IREE_UK_HOST_O "${ZEST_IREE_DIR}/iree_uk_mma_arm_sme2_fmopa_32x32x1_f32_f32.o")
-      set(ZEST_IREE_UK_ELF_O "${ZEST_IREE_DIR}/iree_uk_mma_arm_sme2_fmopa_32x32x1_f32_f32.elf.o")
-      set(ZEST_IREE_UK_BC "${ZEST_IREE_DIR}/iree_uk_mma_arm_sme2_fmopa_32x32x1_f32_f32.aarch64_sme2.bc")
+      set(ZEST_IREE_UK_HOST_O "${ZEST_IREE_DIR}/iree_uk_mma_arm_sme2_fmopa_2vlx2vlx1_f32_f32.o")
+      set(ZEST_IREE_UK_ELF_O "${ZEST_IREE_DIR}/iree_uk_mma_arm_sme2_fmopa_2vlx2vlx1_f32_f32.elf.o")
+      set(ZEST_IREE_UK_BC "${ZEST_IREE_DIR}/iree_uk_mma_arm_sme2_fmopa_2vlx2vlx1_f32_f32.aarch64_sme2.bc")
       set(ZEST_IREE_PACK_LHS_O "${ZEST_IREE_DIR}/iree_uk_pack_lhs_arm_sme2_p2vlx1_f32.o")
       set(ZEST_IREE_PACK_RHS_O "${ZEST_IREE_DIR}/iree_uk_pack_rhs_arm_sme2_p2vlx1_f32.o")
       set(ZEST_IREE_PACK_LHS_BC "${ZEST_IREE_DIR}/iree_uk_pack_lhs_arm_sme2_p2vlx1_f32.aarch64_sme2.bc")
@@ -186,8 +190,48 @@ if(APPLE)
                 "${ZEST_IREE_PACK_RHS_SRC}"
         DEPENDS "${ZEST_IREE_PACK_RHS_SRC}" "${ZESTC}"
         VERBATIM)
-      add_custom_target(zest_iree_ukernel_bc ALL DEPENDS
-        "${ZEST_IREE_UK_BC}" "${ZEST_IREE_PACK_LHS_BC}" "${ZEST_IREE_PACK_RHS_BC}")
+      set(ZEST_IREE_UK_BC_NAME
+          "iree_uk_mma_arm_sme2_fmopa_2vlx2vlx1_f32_f32.aarch64_sme2.bc")
+      set(ZEST_IREE_PACK_LHS_BC_NAME
+          "iree_uk_pack_lhs_arm_sme2_p2vlx1_f32.aarch64_sme2.bc")
+      set(ZEST_IREE_PACK_RHS_BC_NAME
+          "iree_uk_pack_rhs_arm_sme2_p2vlx1_f32.aarch64_sme2.bc")
+      set(IREE_UK_MMA_BC "${IREE_UKERNEL_DIR}/${ZEST_IREE_UK_BC_NAME}")
+      set(IREE_UK_PACK_LHS_BC "${IREE_UKERNEL_DIR}/${ZEST_IREE_PACK_LHS_BC_NAME}")
+      set(IREE_UK_PACK_RHS_BC "${IREE_UKERNEL_DIR}/${ZEST_IREE_PACK_RHS_BC_NAME}")
+      if(EXISTS "${IREE_UKERNEL_DIR}")
+        add_custom_command(
+          OUTPUT "${IREE_UK_MMA_BC}"
+          COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                  "${ZEST_IREE_UK_BC}" "${IREE_UK_MMA_BC}"
+          DEPENDS "${ZEST_IREE_UK_BC}"
+          COMMENT "Copying ${ZEST_IREE_UK_BC_NAME} into IREE"
+          VERBATIM)
+        add_custom_command(
+          OUTPUT "${IREE_UK_PACK_LHS_BC}"
+          COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                  "${ZEST_IREE_PACK_LHS_BC}" "${IREE_UK_PACK_LHS_BC}"
+          DEPENDS "${ZEST_IREE_PACK_LHS_BC}"
+          COMMENT "Copying ${ZEST_IREE_PACK_LHS_BC_NAME} into IREE"
+          VERBATIM)
+        add_custom_command(
+          OUTPUT "${IREE_UK_PACK_RHS_BC}"
+          COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                  "${ZEST_IREE_PACK_RHS_BC}" "${IREE_UK_PACK_RHS_BC}"
+          DEPENDS "${ZEST_IREE_PACK_RHS_BC}"
+          COMMENT "Copying ${ZEST_IREE_PACK_RHS_BC_NAME} into IREE"
+          VERBATIM)
+        add_custom_target(zest_iree_ukernel_bc ALL DEPENDS
+          "${ZEST_IREE_UK_BC}" "${ZEST_IREE_PACK_LHS_BC}" "${ZEST_IREE_PACK_RHS_BC}"
+          "${IREE_UK_MMA_BC}" "${IREE_UK_PACK_LHS_BC}" "${IREE_UK_PACK_RHS_BC}")
+      else()
+        message(WARNING
+          "IREE ukernel directory not found at ${IREE_UKERNEL_DIR}; "
+          "SME2 bitcode will be generated locally but not copied into IREE. "
+          "Set -DIREE_SOURCE_DIR=/path/to/iree.")
+        add_custom_target(zest_iree_ukernel_bc ALL DEPENDS
+          "${ZEST_IREE_UK_BC}" "${ZEST_IREE_PACK_LHS_BC}" "${ZEST_IREE_PACK_RHS_BC}")
+      endif()
       add_executable(test_iree_uk_mma_sme2
         tests/test_iree_uk_mma_sme2.c
         "${ZEST_IREE_UK_HOST_O}"

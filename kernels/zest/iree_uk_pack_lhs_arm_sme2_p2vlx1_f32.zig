@@ -1,7 +1,7 @@
 // IREE data-tiling LHS pack for SME2 f32, 2*vl strip (32 on SVL=512).
 // Matches linalg.pack:
-//   inner_dims_pos = [0, 1], inner_tiles = [32, 1]
-//   source MxK row-major -> dest [ceil(M/32), K, 32, 1]
+//   inner_dims_pos = [0, 1], inner_tiles = [2*vl, 1]
+//   source MxK row-major -> dest [ceil(M/(2*vl)), K, 2*vl, 1]
 // ABI (element offsets and strides, same convention as iree_uk_mma_*):
 //   (src_base, src_offset, src_stride0,
 //    dst_base, dst_offset,

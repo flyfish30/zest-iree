@@ -1,5 +1,5 @@
 // Standalone C test for Zest-generated IREE inner_tiled SME2 ukernel:
-//   iree_uk_mma_arm_sme2_fmopa_32x32x1_f32_f32
+//   iree_uk_mma_arm_sme2_fmopa_2vlx2vlx1_f32_f32
 //
 // Validates:
 //   1. Exact 10-argument IREE handleInnerTiledMmaUkernel ABI
@@ -16,7 +16,7 @@
 #include <string.h>
 #include <time.h>
 
-extern void iree_uk_mma_arm_sme2_fmopa_32x32x1_f32_f32(
+extern void iree_uk_mma_arm_sme2_fmopa_2vlx2vlx1_f32_f32(
     const void *lhs_base, int64_t lhs_offset,
     const void *rhs_base, int64_t rhs_offset,
     void *acc_base, int64_t acc_offset,
@@ -91,7 +91,7 @@ static int run_case(int32_t k_outer, int32_t im, int32_t in, int32_t ik,
     ref_buf[i] = v;
   }
 
-  iree_uk_mma_arm_sme2_fmopa_32x32x1_f32_f32(
+  iree_uk_mma_arm_sme2_fmopa_2vlx2vlx1_f32_f32(
       lhs_buf, lhs_off, rhs_buf, rhs_off, acc_buf, acc_off,
       k_outer, im, in, ik);
 
@@ -198,7 +198,7 @@ static void run_bench(int32_t M, int32_t N, int32_t K, int32_t im, int32_t in) {
       for (int32_t nt = 0; nt < n_tiles; ++nt) {
         int64_t rhs_off = (int64_t)nt * K * tile_n;
         int64_t acc_off = ((int64_t)mt * n_tiles + nt) * tile_m * tile_n;
-        iree_uk_mma_arm_sme2_fmopa_32x32x1_f32_f32(
+        iree_uk_mma_arm_sme2_fmopa_2vlx2vlx1_f32_f32(
             lhs, lhs_off, rhs, rhs_off, acc, acc_off, K, im, in, 1);
       }
     }

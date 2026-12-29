@@ -608,7 +608,7 @@ ACC: [inner_acc]   （连续内存，语义为 acc += lhs * rhs）
 2. **专用 IREE ukernel 描述与代码生成**：
    - 按 `(elem_a, elem_b, elem_acc, tile_m, tile_n, way)` 生成严格符合 `IREECPUAttrs.cpp:1645-1670` ABI 的导出函数（零 stride，元素单位 offset）：
      ```c
-     void iree_uk_mma_arm_sme2_fmopa_32x32x1_f32_f32(
+     void iree_uk_mma_arm_sme2_fmopa_2vlx2vlx1_f32_f32(
          const void *lhs_base, int64_t lhs_offset,
          const void *rhs_base, int64_t rhs_offset,
          void *acc_base,       int64_t acc_offset,
@@ -643,15 +643,15 @@ ACC: [inner_acc]   （连续内存，语义为 acc += lhs * rhs）
      --iree-llvmcpu-enable-llvm-ukernels=inner_tiled \
      -o build/gemm_inner_tiled_sme2.vmfb
    ```
-   初期通过 `hal.executable.objects` 传入 Zest `.bc`（BYO 路径），稳定后再决定是否登记进 `compiler/plugins/target/LLVMCPU/builtins/ukernel/CMakeLists.txt`。
+   `.bc` 由本仓库 `zest-iree` 用 `zestc` 生成，再拷贝到 IREE 的 `compiler/plugins/target/LLVMCPU/builtins/ukernel/`。IREE 编译器只嵌入这些预生成文件，不再调用 `zestc`。
 
 关于 `linalg.pack`：
 - **RHS（常量权重）**：`inner_tiled` 路径下由 IREE 在编译期常量折叠，运行时零开销。
-- **LHS / 动态 RHS**：f32、inner tile `[32, 1]` 的 pack 已改由 Zest bitcode ukernel `iree_uk_pack_lhs_arm_sme2_p2vlx1_f32` 与 `iree_uk_pack_rhs_arm_sme2_p2vlx1_f32` 执行，布局为 `.strip = 2*vl`。
+- **LHS / 动态 RHS**：f32、inner tile `[2VL, 1]` 的 pack 已改由 Zest bitcode ukernel `iree_uk_pack_lhs_arm_sme2_p2vlx1_f32` 与 `iree_uk_pack_rhs_arm_sme2_p2vlx1_f32` 执行，布局为 `.strip = 2*vl`。
 
 #### 4.8.6 分阶段实施顺序
 
-1. **阶段 1（Zest 侧独立验证）**：放开 `tile.mopa` `.strip = 2*vl`，实现 IREE ukernel 生成模板并产出 `iree_uk_mma_arm_sme2_fmopa_32x32x1_f32_f32.aarch64_sme2.bc`；用独立 C 单测按 `iree_uk_mma_*` 精确 ABI 验证正确性与单核 GFLOP/s。
+1. **阶段 1（Zest 侧独立验证）**：放开 `tile.mopa` `.strip = 2*vl`，实现 IREE ukernel 生成模板并产出 `iree_uk_mma_arm_sme2_fmopa_2vlx2vlx1_f32_f32.aarch64_sme2.bc`；用独立 C 单测按 `iree_uk_mma_*` 精确 ABI 验证正确性与单核 GFLOP/s。
 2. **阶段 2（IREE 侧端到端闭环）**：在本地 IREE 分支完成上述 4 处改动并接入 Zest `.bc`；直接编译标准 `kernels/gemm_linalg_matmul.mlir`，验证 `48×80×100`、`256³`、`512³`、`1024³` 正确性，确认 `.optimized.ll` / `.s` 中保留 `aarch64_new_za` 且发出 `fmopa`。
 3. **阶段 3（pack ukernel）**：f32 的 LHS/RHS `linalg.pack` 已接入 Zest 2VL bitcode ukernel，覆盖 IREE 需要的 `2vl x 2vl` 布局。`bf16` / `f16` / `i8` 以及运行期 scalable `2VL×2VL` 仍待后续扩展。
 
