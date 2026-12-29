@@ -23,7 +23,7 @@ IREE 已经有一条 ArmSME 降级：f32 纯 matmul 选 `[8]×[8]` 虚拟 ZA til
 
 1. **Custom dispatch 已落地。** IREE 负责形状和绑定；f32-only 的 `pack_lhs` / `pack_rhs` / `gemm_sme_packed` 以 freestanding ELF 挂到 `hal.executable.objects`。一次 GEMM 收成单 dispatch，scratch 放在静态 `.bss`。
 2. **宿主直调已落地。** `--device native` 把同一套 kernel 编成 Mach-O 链进 `gemm_cli`，去掉 VM / HAL invoke 固定开销。重复调用同一 `B` 时复用 packed RHS。
-3. **内层 K 循环位码仍未做。** 等 IREE 的 `inner_tiled` 槽覆盖 SME2 后，再把 Zest 核收成 `iree_uk_pack_sme2_*` 与 `iree_uk_mma_arm_sme2_*`。
+3. **ukernel 化已完成架构选型，尚未开工。** 决策改为对接 IREE 新的 `iree_codegen.inner_tiled` + `iree_uk_mma_*`（放弃旧 `iree_uk_pack`/`iree_uk_mmt4d` 和手写 `iree_codegen.ukernel.generic`）；Zest 保留现有 KleidiAI 通用接口不动，新增面向 IREE `inner_tiled` 契约的专用微核生成路径（`.strip = 2*vl`、输出 LLVM bitcode `.bc`）。具体设计见 §4.8。
 
 不要把整颗 Zest GEMM 直接塞进 IREE 现有的 workgroup 循环里改个符号名。两边的布局、ZA 合约和线程切分都不一样。当前 native 路径在 `256³` / `512³` / `1024³` 上已经超过单线程 Accelerate，见 §4.6。
 
@@ -353,11 +353,10 @@ Zest 函数属性已经具备接入所需信息。本机 `gemm_sme_packed_musl.o
 
 约束：
 
-- 一个 dispatch 使用 `local-sync` 或 `inline`，workgroup count = `1x1x1`。ZA 不能跨工作组共享。
 - IREE 继续传入行主序 A/B/C。
 - shim 在一次调用里完成 `pack_lhs`、按需 `pack_rhs`、`gemm_sme_packed`。
-- packed LHS 使用 32 MB 静态 `.bss` scratch；packed RHS 另有同样大小的静态 cache。
-- 多线程版本仍未做：按 M 方向切 workgroup，每个工作组处理自己的行块，B 面板 pack 一次后共享只读。
+- packed LHS 按 worker 分槽；packed RHS 另有静态 cache。
+- 多线程按 M 切 workgroup。每个工作组处理自己的行块，B 面板 pack 一次后共享只读。ZA 不能跨工作组共享。
 
 当前对象生成走 `scripts/compile_zest.sh`：f32-only pack / gemm 编成 `aarch64-linux-musl` ELF，shim 与 `sme_abi.S` 用 `clang -target aarch64-none-elf`，再分别打出标准 HAL VMFB 和 `inline-dynamic` VMFB。宿主 `--device native` 由 CMake 另编一套 `aarch64-macos` Mach-O。
 
@@ -388,18 +387,11 @@ gemm_sme_packed(elem_a, elem_b, elem_c, dst_pack, bias_mode, has_clamp,
                 a_packed, b_packed, bias, c, c_stride_row, m, n, k, clamp_bounds)
 ```
 
-f32 第一版固定：`elem=5`，行主序 `order=0`，`dst_pack=0`，`has_clamp=0`。`bias_mode=0` 表示覆盖写 `C = A*B`；`bias_mode=6` 表示从 `C_init` 装入 ZA，写出 `C = A*B + C_init`。
+f32 调用使用生成头文件里的枚举：`ZEST_ELEM_F32`、`ZEST_LHS_ORDER_MXK`、`ZEST_RHS_ORDER_KXN`、`ZEST_DST_LAYOUT_ROW_MAJOR`、`ZEST_BIAS_MODE_NONE`、`ZEST_CLAMP_OFF`。`C = A*B + C_init` 走 `gemm_sme_packed_add_c_f32`。
 
-**第二阶段：内层 K 循环位码（IREE 主路径）**
+**第二阶段：ukernel 化**
 
-等下面条件齐了再做：
-
-1. Zest 提供公开 `--emit-bc`，产物无 libc、无 Mach-O、triple 可重定位。
-2. 符号改成 IREE 约定：`iree_uk_pack_sme2_*`、`iree_uk_mma_arm_sme2_fmopa_*`。
-3. `#24311` 或后续 PR 给 AArch64 加上 SME2 `inner_tiled` 布局；或者先用 transform spec 把 matmul 替换成对 ukernel 的调用。
-4. `#24833` 的属性剥离放过 `aarch64_new_za` 与 streaming 属性。
-
-这一阶段 IREE 继续做 data tiling、分发和融合；Zest 只替换一块内 tile 的 K 循环，以及 SME2 专用 pack。`#24574` 的选择器按符号查找，用户位码优先于内置实现。
+评估和分阶段实现见 §4.8。目标仍是让 IREE 继续做 tiling、分发和融合，Zest 只提供 pack 与 MMA 微核。当前不能把现有符号直接改名为 `iree_uk_mmt4d`。
 
 ### 4.3 为什么不直接把 Zest `.bc` 替换 IREE codegen 出来的整个 GEMM 函数
 
@@ -466,7 +458,7 @@ Darwin ARM64 把 `x18` 留作平台寄存器，抢占后会被清零。Zest 对�
 现在 `module.gemm` 调用：
 
 ```text
-gemm_sme_packed(..., bias_mode=6, bias=C_init, c=C, ...)
+gemm_sme_packed_add_c_f32(a_packed, b_packed, C_init, C, ...)
 ```
 
 每个 `2vl × 2vl` tile 先 `tile.load` `C_init`，再沿 K 做 `mopa`，最后 `tile.store` 到 `C`。数学语义仍是 `C = A*B + C_init`，舍入顺序与常见 `beta=1` GEMM 一致：`C_init` 先进入累加器，再累加外积。
@@ -541,9 +533,159 @@ ZA 累加不改变 dispatch 边界上的内存契约。kernel 返回前退出流
 | 3 | f32-only、ELF / Mach-O 的 pack + gemm 产物 | 已完成 |
 | 4 | `kernels/gemm_zest_dispatch.mlir` 与对象搜索路径 | 已完成 |
 | 5 | 256³ / 512³ / 1024³ benchmark，单线程超过 Accelerate | 已完成（`native`） |
-| 6 | 再评估 ukernel 化 | 未开始，依赖 IREE `inner_tiled` SME2 符号 |
+| 6 | 再评估 ukernel 化 | 评估完成，设计见 §4.8；实现未开始 |
 | 7 | 在 ZA store 前融合 ReLU / clamp | 未开始 |
 | 8 | 按 M 切分的多线程 SME2 GEMM | 已完成（kernel 源码不改，shim / dispatch / native 线程池切 M） |
+
+### 4.8 ukernel 化架构决策与实现方案
+
+日期：2026-12-25（修订）。本节给出 IREE ukernel 化的正式接口选型、布局对齐结论与分阶段实现方案；当前 custom dispatch 与 `--device native` 路径保持不变。
+
+#### 4.8.1 接口选型结论
+
+正式目标确定为 **对接 IREE 新的 `iree_codegen.inner_tiled` + `iree_uk_mma_*` bitcode ukernel 框架**，不走旧 `iree_uk_pack` / `iree_uk_mmt4d`，也不把 `iree_codegen.ukernel.generic` 当作接入接口。
+
+三条路径的源码核对结果：
+
+| 路径 | 入口 | 本机 IREE 源码现状 | 裁定 |
+|---|---|---|---|
+| 旧 C ukernel | `iree_uk_pack` / `iree_uk_mmt4d` | `pack.h` 明确注释 LLVMCPU 后端不用 `iree_uk_pack`（仅 VMVX）；`KernelDispatch.cpp:1784` 在 `+sme` 上直接 `return false` 禁用；`UKernel.cpp:62-66` 链接 `ukernel_bitcode_arm_64.bc` 时强制加 `AlwaysInline` 并剥离 target 属性 | **不选**。已逐步退场，且强制内联与 SME2 `za=new` / streaming 边界冲突 |
+| 新 bitcode ukernel | `iree_codegen.inner_tiled` + `iree_uk_mma_*` | `DataTiledMMAAttr` + `TileSwizzle` + `LLVMCPUSelectUKernels` 为 CPU 新主线；`UKernelProviderAttr` 原生支持 `hal.executable.objects` BYO 覆盖内置位码；`LLVMCPUTarget.cpp:578-582` 走 `linkBitcodeObjects`，**不强行加 `AlwaysInline`，也不调 `stripFunctionTargetAttrs`**，可完整保留 `aarch64_new_za` / `aarch64_pstate_sm_body` | **正式目标**。能吃满 `SetEncoding` / `MaterializeEncoding`、权重常量预打包与消费者融合 |
+| 通用低级 op | `iree_codegen.ukernel.generic` | 并非与前两者并列的架构接口，而是 `mmt4d` 与 `inner_tiled` 在 `LowerUKernelsToCalls` 之前共同降级到的内部 IR op | **不选**。在输入 MLIR 中手写它会绕开 IREE data-tiling、encoding 与融合，等价于重做 custom dispatch |
+
+#### 4.8.2 Zest / KleidiAI 布局与 IREE `inner_tiled` 的逐字节对齐
+
+Zest 现行 KleidiAI 通用接口（`pack_lhs` / `pack_rhs` / `gemm_sme_packed`）采用 **`1*vl` 条带**（M4 Pro `SVL = 512 bit` 下 `vl = SVLs = 16`，`way = W = 32 / elem_bits`，即 `f32: 1`, `f16/bf16/i16: 2`, `i8/u8: 4`）：
+
+- 现行 Zest packed LHS / RHS（headerless）：`[M_strip = ceil(M / vl)][k_outer = ceil(K / W)][vl][W]`。
+- 现行 `gemm_sme_packed` 算 `2*vl × 2*vl`（4 颗 ZA tile）时，把相邻两条 `1*vl` strip 视作 `a0` / `a1`，跨度为一整段 K，对一组 `2*vl` 行而言顺序是 **`[m_sub ∈ {0,1}][k_outer][vl][W]`**（条带在外，K 在内）。
+
+IREE `inner_tiled`（`KernelDispatch.cpp:3439-3452`、`IREECPUAttrs.cpp:1637-1670`）把外层并行维 `(M_outer, N_outer)` tile 到 `1`，保留 `K_outer` 不切分，单次 `iree_uk_mma_*` 调用收到的切片为：
+
+```text
+LHS: [k_outer][inner_lhs]
+RHS: [k_outer][inner_rhs]
+ACC: [inner_acc]   （连续内存，语义为 acc += lhs * rhs）
+```
+
+对应的两种几何选择：
+
+1. **`1*vl × 1*vl × W`（`16×16×W`）**：布局与现行 Zest `pack_lhs` / `pack_rhs` 100% 逐字节一致，但每次调用只用 1 颗 ZA tile，算术强度减半且频繁进出 streaming/ZA，性能不可接受。
+2. **`2*vl × 2*vl × W`（`32×32×W`，吃满 4 颗 ZA tile）**：
+   - IREE `DataTiledMMAAttr` 默认行主序内块（无需自定义 `TileSwizzle` 置换）生成的张量布局为：
+     - LHS：`[M / (2*vl)][K / W][2*vl][W]`
+     - RHS：`[N / (2*vl)][K / W][2*vl][W]`（`CPUEncodingExternalModels.cpp:968-971` 已把 RHS 外层置为 `(N_outer, K_outer)`）
+     - ACC：`[M / (2*vl)][N / (2*vl)][2*vl][2*vl]`（连续行主序）
+   - 这与 KleidiAI 的 **`p2vlxW`（`2*vl` 条带）** 完全一致；同一 `k` 步内 `A0`、`A1` 紧邻，对 SME2 `ld1.pn.x4` 局部性更优。
+   - 与现行 Zest `gemm_sme_packed` 的差异仅有三点：(a) `src/layout.zig:470-486` (`checkMopa`) 目前把 `tile.mopa` 的 `.strip` 限制在 `1*vl`；(b) IREE 要求 `acc += A*B` 累加语义；(c) IREE 传进来的是已 pad、无尾块、编译期定型的微块，无需通用核的运行时类型分发与边界谓词。
+
+**结论：不动 Zest 面向通用推理引擎的 KleidiAI 接口（`pack_lhs` / `pack_rhs` / `gemm_sme_packed`）；在 Zest 中新增一条面向 IREE `inner_tiled` 契约的专用微核生成路径，直接产出 `.bc` 位码。**
+
+#### 4.8.3 整体架构
+
+```text
+标准 MLIR 输入 (linalg.matmul: f32 / bf16 / f16 / i8)
+    │
+    ▼  IREE: SetEncoding + MaterializeEncoding (选 SME2 DataTiledMMAAttr)
+  [linalg.pack LHS]   [linalg.pack RHS (常量权重在编译期折叠)]
+          │                      │
+          ▼                      ▼
+  iree_codegen.inner_tiled (#iree_cpu.data_tiled_mma_layout<MMA_ARM_SME2_*>)
+          │
+          ▼  IREE: LLVMCPUSelectUKernels + LowerBitcodeUKernels
+  hal.executable.objects ◄─── Zest IREE ukernel 生成路径产出的 .bc
+  (iree_uk_mma_arm_sme2_*.aarch64_sme2.bc)
+          │
+          ▼  IREE: linkBitcodeObjects (保留 aarch64_new_za / locally_streaming)
+  [linalg.unpack ACC] (+ 消费者融合: bias / ReLU / clamp)
+```
+
+#### 4.8.4 Zest 侧设计：专用 IREE ukernel 生成路径
+
+1. **放开 `tile.mopa` 支持 `.strip = 2*vl`**：
+   - 仅扩展 `src/layout.zig` (`checkMopa`) 与 `src/ezir/lower_ezir.zig` 的步长计算，使 `layout.zTile(2 * vl, k, .{ .way = W, .strip = 2 * vl })` 合法。
+   - 原有 `.strip = vl` 通用核语义与机器码一行不变。
+2. **专用 IREE ukernel 描述与代码生成**：
+   - 按 `(elem_a, elem_b, elem_acc, tile_m, tile_n, way)` 生成严格符合 `IREECPUAttrs.cpp:1645-1670` ABI 的导出函数（零 stride，元素单位 offset）：
+     ```c
+     void iree_uk_mma_arm_sme2_fmopa_32x32x1_f32_f32(
+         const void *lhs_base, int64_t lhs_offset,
+         const void *rhs_base, int64_t rhs_offset,
+         void *acc_base,       int64_t acc_offset,
+         int32_t k_outer,
+         int32_t intrinsics_m, int32_t intrinsics_n, int32_t intrinsics_k);
+     ```
+   - 核内属性标为 `interface_sm=compatible`、`body_sm=locally_streaming`、`za=new`、**`noinline`**；单次 ZA 生命周期覆盖整个 `(intrinsics_m, intrinsics_n)` 网格，摊销 `smstart` / `smstop` 开销。
+   - 满块无尾块分支；每块 `32×32` 先 `tile.load(acc, C_tile)`，跑完 `k_outer * intrinsics_k` 组 `4*W` 流水 `*mopa`，再 `tile.store(C_tile, acc)`。
+   - 同一模板覆盖 `f32 (W=1)`、`bf16 / f16 (W=2)`、`i8 / u8 (W=4)`。
+3. **`zestc` 输出 IREE 兼容 `.bc`**：
+   - 增加 `--emit-bc`，目标 `aarch64-unknown-unknown-eabi-elf`、`+sme2,+reserve-x18`，按 `isMatchingUKernelFile` 规则命名为 `iree_uk_mma_arm_sme2_*.aarch64_sme2.bc`。
+   - 若 LLVM 发出 `__arm_tpidr2_save` 调用，将 `sme_abi.S` 的最小实现以 `internal` linkage 链入同一 `.bc`，保证单文件零外部依赖。
+
+#### 4.8.5 IREE 侧设计：最小 `inner_tiled` 接入
+
+源码约束（`CPUEncodingExternalModels.cpp:1826-1834`）：IREE 当前 `inner_tiled` encoding 物化尚未打通动态 `scalable` 维度的 `expand_shape`（见该处 `TODO`），且 `getMmaIntrinsicsForTargetConfig` 仅接入了 x86 与 RISC-V RVV。RISC-V RVV 已通过 `DataTiledMMAAttr` 的 `vlen` 字段（静态参数化向量长度）稳定绕过该限制。
+
+因此 IREE 侧先采用 **`vlen` 参数化**（M4 上 `vlen = 512` 对应 `32×32`），改动集中在 4 处：
+
+1. **`IREECPUEnums.td`**：新增 `MMA_ARM_SME2_FMOPA_2VLx2VLx1_F32_F32`（后续按同模式扩展 `BF16` / `F16` / `I8`）。
+2. **`IREECPUAttrs.cpp`**：注册 `getIntrinsicMNKShape`、`getABCElementTypes`、`getIntrinsicSwizzle`（默认行主序内块即与 `zTile(.strip = 2*vl)` 完全一致，无需自定义 permutation）。
+3. **`CPUEncodingExternalModels.cpp`**：在 `getMmaIntrinsicsForTargetConfig` 中增加 `isAArch64(config)` + `hasSME2Feature(config)` 分支，并在 `getRegisterSpaceBytes` 中提供 4 颗 ZA tile 的寄存器预算。
+4. **编译标志与 BYO 位码**：
+   ```bash
+   iree-compile kernels/gemm_linalg_matmul.mlir \
+     --iree-hal-target-device=local \
+     --iree-hal-local-target-device-backends=llvm-cpu \
+     --iree-llvmcpu-target-cpu=host \
+     --iree-llvmcpu-target-cpu-features=+sme,+sme2 \
+     --iree-opt-data-tiling \
+     --iree-llvmcpu-enable-inner-tiled \
+     --iree-llvmcpu-enable-llvm-ukernels=inner_tiled \
+     -o build/gemm_inner_tiled_sme2.vmfb
+   ```
+   初期通过 `hal.executable.objects` 传入 Zest `.bc`（BYO 路径），稳定后再决定是否登记进 `compiler/plugins/target/LLVMCPU/builtins/ukernel/CMakeLists.txt`。
+
+关于 `linalg.pack`：
+- **RHS（常量权重）**：`inner_tiled` 路径下由 IREE 在编译期常量折叠，运行时零开销。
+- **LHS（动态激活）**：先用 IREE 默认 `linalg.pack` 跑通端到端正确性；随后再将 Zest `pack_lhs`（`.strip = 2*vl` 版本）以 bitcode ukernel 接入，消除 SME-only 目标上的标量 pack 瓶颈。
+
+#### 4.8.6 分阶段实施顺序
+
+1. **阶段 1（Zest 侧独立验证）**：放开 `tile.mopa` `.strip = 2*vl`，实现 IREE ukernel 生成模板并产出 `iree_uk_mma_arm_sme2_fmopa_32x32x1_f32_f32.aarch64_sme2.bc`；用独立 C 单测按 `iree_uk_mma_*` 精确 ABI 验证正确性与单核 GFLOP/s。
+2. **阶段 2（IREE 侧端到端闭环）**：在本地 IREE 分支完成上述 4 处改动并接入 Zest `.bc`；直接编译标准 `kernels/gemm_linalg_matmul.mlir`，验证 `48×80×100`、`256³`、`512³`、`1024³` 正确性，确认 `.optimized.ll` / `.s` 中保留 `aarch64_new_za` 且发出 `fmopa`。
+3. **阶段 3（性能与类型扩展）**：补齐动态 LHS `linalg.pack` 的 SME2 bitcode ukernel；用同一模板扩展 `bf16` / `f16` / `i8`；待上游修完 `CPUEncodingExternalModels.cpp:1826` 后，将静态 `vlen` 升级为运行期 scalable `2VL×2VL`。
+
+#### 4.8.7 明确不做的事
+
+- 不改动 Zest 现有 KleidiAI 通用接口（`pack_lhs` / `pack_rhs` / `gemm_sme_packed`）的签名与语义。
+- 不把 Zest 核改名为 `iree_uk_mmt4d` 或 `iree_uk_pack`。
+- 不在输入 MLIR 中手写 `iree_codegen.ukernel.generic` 作为长期方案。
+- 不替换当前 `--device native` 性能路径；ukernel 化的验收目标是让 IREE 标准 `linalg.matmul` 编译链路原生跑到 SME2 高性能。
+
+### 4.9 延伸评估：IREE 框架下 Zest 支持 RVV 与 RISC-V 64 矩阵扩展的价值
+
+日期：2026-12-26。本节结合本地 IREE 与 Zest 源码现状，分别评估纯 RVV 与 RISC-V 64 矩阵扩展（VME / IME / AME 及厂商扩展）接入 IREE `inner_tiled + iree_uk_mma_*` 框架的价值与优先级。
+
+#### 4.9.1 本机 IREE 与 Zest 现状
+
+- **IREE 侧**：
+  - **纯 RVV**：`CPUEncodingExternalModels.cpp:628-643` 已在 `inner_tiled` 中接入 12 个 `vlen` 参数化的浮点 `MMA_RISCV_V_*` intrinsic（f32 / f16 / bf16，走 MLIR/LLVM 向量 codegen）；旧 `mmt4d`（`runtime/src/iree/builtins/ukernel/arch/riscv_64/`）也已有手写 C/intrinsic 核（含 `i8` 与 SpacemiT `+xsmtvdot`）。但新的 `builtins/ukernel/` 下尚无任何 RISC-V bitcode 种子，`inner_tiled` 也缺少整数（`i8`）与量化点积 intrinsic。
+  - **RISC-V 矩阵扩展**：IREE 侧几乎空白——`inner_tiled` 中为 0（无 VME / IME / AME / 厂商矩阵 intrinsic 或 bitcode ukernel），旧 `mmt4d` 也仅覆盖了 SpacemiT `+xsmtvdot` 一种点积扩展。
+- **Zest 侧**：
+  - 语言与 IR 层已把外积收缩 `@tileMopa`（Arm SME2、RISC-V VME）与内积块乘 `@tileMma`（RISC-V IME / AME、Hexagon HMX、Intel AMX）统一到同一套 `RegTile` + `zTile` 布局代数中，`TargetProfile.reg_tile_pool` 已预留 `.rvv_vme` / `.rvv_ame` / `.rvv_ime`；当前路线优先级仍为 P0 SME2，RVV 向量保持可用，RISC-V 矩阵扩展处于跟踪状态。
+
+#### 4.9.2 分方向价值评估
+
+| 方向 | IREE 现状与缺口 | Zest 接入的价值 | 综合评级 |
+|---|---|---|---|
+| **纯 RVV（`+v` / `+zvfh` / `+zvfbfwma`）** | IREE 浮点 `inner_tiled`（`vlen` 参数化）与 LLVM 向量化已较完整；主要缺口在 `inner_tiled` 的 `i8`/量化微核与高 LMUL 寄存器分配/流水线调优 | 边际收益有限（相对 LLVM 向量化主要是尾端调度优化与 `i8` 补缺），但可低成本复用 IREE 现成的 RISC-V `inner_tiled` 管线验证跨架构 BYO bitcode 流程 | **中低〜中等**（顺带验证与整数补缺，非核心痛点） |
+| **RISC-V 64 矩阵扩展（VME / IME / AME 及厂商扩展）** | 标准多路线并存（外积 VME、向量内积 IME、独立矩阵寄存器 AME）加厂商私有扩展，碎片化严重；IREE 上游短期难以通过通用 MLIR codegen 逐一覆盖 | **结构性高价值**。借助 §4.8 确立的「IREE `inner_tiled` + Zest BYO `.bc`」范式，无需为每套矩阵扩展重写 IREE 中端 codegen，只需注册对应 `MMAIntrinsic` 并由 Zest 生成微核 `.bc`，即可立即继承 IREE 的图优化、常量权重预打包、调度与算子融合；其中 VME 与 SME2 外积模型高度同构，IME / AME 可复用 `@tileMma` 模板 | **极高**（长期战略切入点，且与 Zest 定位高度契合） |
+
+#### 4.9.3 节奏与务实建议
+
+1. **当下不抢跑 RISC-V 矩阵后端**：VME / IME / AME 的官方规范、上游 LLVM intrinsic/ABI 与现货硬件均未像 Apple M4 SME2 那样成熟稳定，过早投入会被规范变动与无真机实测拖慢。
+2. **先以 SME2 跑通并固化范式**：在 SME2 上把「Zest IREE ukernel 生成路径 → `.bc` → IREE `inner_tiled`」的接口契约、打包布局与编译验证彻底做实。
+3. **保持 IR 与模板层架构解耦**：Zest 侧的 IREE ukernel 生成规范保持面向 `RegTile` 与 `TileSwizzle` 抽象（不把 SME2 / ZA 细节硬编码进上层契约），使未来面向 RVV 整数微核或具体落地的 RISC-V 矩阵芯片（VME / IME / AME / 厂商扩展）时，能够以极小增量直接复用整条 IREE 接入链路。
 
 ---
 
