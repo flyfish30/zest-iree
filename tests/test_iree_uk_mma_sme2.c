@@ -14,7 +14,7 @@ extern void iree_uk_mma_arm_sme2_fmopa_2vlx2vlx1_f32_f32(
     const void *lhs_base, int64_t lhs_offset, const void *rhs_base,
     int64_t rhs_offset, const void *cinit_base, int64_t cinit_offset,
     int64_t cinit_stride0, void *c_base, int64_t c_offset, int64_t c_stride0,
-    int32_t k_outer, int32_t m_tiles, int32_t n_tiles, int32_t k_inner,
+    int32_t k_outer, int32_t m_tiles, int32_t n_tiles, int32_t flags,
     int64_t c_rows, int64_t c_cols);
 
 enum { kTile = 32 };
@@ -32,15 +32,13 @@ static void ref_mma(const float *lhs, const float *rhs, const float *cinit,
     for (int32_t nt = 0; nt < n_tiles; ++nt) {
       const float *a = lhs + (int64_t)mt * k * kTile;
       const float *b = rhs + (int64_t)nt * k * kTile;
-      const float *init =
-          cinit + (int64_t)mt * cinit_stride0 + (int64_t)nt * kTile * kTile;
       for (int r = 0; r < kTile; ++r) {
         int64_t row = (int64_t)mt * kTile + r;
         if (row >= c_rows) break;
         for (int col = 0; col < kTile; ++col) {
           int64_t cc = (int64_t)nt * kTile + col;
           if (cc >= c_cols) break;
-          float sum = init[r * kTile + col];
+          float sum = cinit[row * cinit_stride0 + cc];
           for (int32_t kk = 0; kk < k; ++kk) {
             sum += a[kk * kTile + r] * b[kk * kTile + col];
           }
@@ -56,8 +54,8 @@ static int run_case(int32_t k, int32_t m_tiles, int32_t n_tiles, int64_t c_rows,
                     int64_t cinit_off, int64_t c_off, int nonzero_acc) {
   const int64_t lhs_elems = (int64_t)m_tiles * k * kTile;
   const int64_t rhs_elems = (int64_t)n_tiles * k * kTile;
-  const int64_t cinit_stride0 = (int64_t)n_tiles * kTile * kTile;
-  const int64_t cinit_elems = (int64_t)m_tiles * cinit_stride0;
+  const int64_t cinit_stride0 = c_cols + 4;
+  const int64_t cinit_elems = c_rows * cinit_stride0;
   const int64_t c_stride0 = c_cols + 8;
   const int64_t c_elems = c_rows * c_stride0;
   (void)c_cols;
@@ -80,13 +78,17 @@ static int run_case(int32_t k, int32_t m_tiles, int32_t n_tiles, int64_t c_rows,
 
   for (int64_t i = 0; i < lhs_elems; ++i) lhs[lhs_off + i] = det_val(i + 1, 0.5f);
   for (int64_t i = 0; i < rhs_elems; ++i) rhs[rhs_off + i] = det_val(i + 10007, 0.5f);
-  for (int64_t i = 0; i < cinit_elems; ++i) {
-    cinit[cinit_off + i] = nonzero_acc ? det_val(i + 50021, 1.0f) : 0.0f;
+  for (int64_t row = 0; row < c_rows; ++row) {
+    for (int64_t col = 0; col < c_cols; ++col) {
+      int64_t i = row * cinit_stride0 + col;
+      cinit[cinit_off + i] = nonzero_acc ? det_val(i + 50021, 1.0f) : 0.0f;
+    }
   }
 
+  int32_t flags = nonzero_acc ? 0 : 1;
   iree_uk_mma_arm_sme2_fmopa_2vlx2vlx1_f32_f32(
       lhs, lhs_off, rhs, rhs_off, cinit, cinit_off, cinit_stride0, c, c_off,
-      c_stride0, k, m_tiles, n_tiles, 1, c_rows, c_cols);
+      c_stride0, k, m_tiles, n_tiles, flags, c_rows, c_cols);
   ref_mma(lhs + lhs_off, rhs + rhs_off, cinit + cinit_off, cinit_stride0,
           ref, c_stride0, k, m_tiles, n_tiles, c_rows, c_cols);
 
@@ -138,7 +140,7 @@ static void run_bench(int32_t M, int32_t N, int32_t K) {
   int32_t n_tiles = N / kTile;
   size_t lhs_size = (size_t)m_tiles * K * kTile;
   size_t rhs_size = (size_t)n_tiles * K * kTile;
-  size_t cinit_size = (size_t)m_tiles * n_tiles * kTile * kTile;
+  size_t cinit_size = (size_t)M * N;
   size_t c_size = (size_t)M * N;
   float *lhs = (float *)aligned_alloc(64, ((lhs_size * sizeof(float) + 63) / 64) * 64);
   float *rhs = (float *)aligned_alloc(64, ((rhs_size * sizeof(float) + 63) / 64) * 64);
@@ -152,7 +154,7 @@ static void run_bench(int32_t M, int32_t N, int32_t K) {
   const int warmup = 5;
   const int samples = 25;
   double times[25];
-  int64_t cinit_stride0 = (int64_t)n_tiles * kTile * kTile;
+  int64_t cinit_stride0 = N;
   for (int it = 0; it < warmup + samples; ++it) {
     memset(c, 0, c_size * sizeof(float));
     double t0 = now_sec();
