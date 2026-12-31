@@ -1,7 +1,6 @@
-// Standalone C test for Zest-generated IREE SME2 ukernel:
-//   iree_uk_mma_arm_sme2_fmopa_2vlx2vlx1_f32_f32
-//
-// Validates the workgroup ABI that loads packed C_init and stores row-major C.
+// Standalone C test for the Zest SME2 grid MMA ukernels used by IREE.
+// Covers packed and row-major output, fused ReLU, accumulate and overwrite
+// modes, k == 0, and padded strides on every operand.
 
 #include <math.h>
 #include <stdint.h>
@@ -10,185 +9,136 @@
 #include <string.h>
 #include <time.h>
 
-extern void iree_uk_mma_arm_sme2_fmopa_2vlx2vlx1_f32_f32(
-    const void *lhs_base, int64_t lhs_offset, const void *rhs_base,
-    int64_t rhs_offset, const void *cinit_base, int64_t cinit_offset,
-    int64_t cinit_stride0, void *c_base, int64_t c_offset, int64_t c_stride0,
-    int32_t k_outer, int32_t m_tiles, int32_t n_tiles, int32_t flags,
-    int64_t c_rows, int64_t c_cols);
+#define SIG                                                                    \
+  (const void *, int64_t, int64_t, const void *, int64_t, int64_t, void *,     \
+   int64_t, int64_t, int64_t, int64_t, int64_t, int32_t)
+typedef void (*mma_fn) SIG;
+extern void iree_uk_mma_grid_arm_sme2_fmopa_2vlx2vlx1_f32_f32 SIG;
+extern void iree_uk_mma_grid_relu_arm_sme2_fmopa_2vlx2vlx1_f32_f32 SIG;
+extern void iree_uk_mma_grid_rm_arm_sme2_fmopa_2vlx2vlx1_f32_f32 SIG;
+extern void iree_uk_mma_grid_rm_relu_arm_sme2_fmopa_2vlx2vlx1_f32_f32 SIG;
 
-enum { kTile = 32 };
+#define ASIG                                                                   \
+  (const void *, int64_t, int64_t, const void *, int64_t, int64_t,             \
+   const void *, int64_t, int64_t, void *, int64_t, int64_t, int64_t, int64_t, \
+   int64_t)
+typedef void (*acc_fn) ASIG;
+extern void iree_uk_mma_grid_acc_arm_sme2_fmopa_2vlx2vlx1_f32_f32 ASIG;
+extern void iree_uk_mma_grid_acc_relu_arm_sme2_fmopa_2vlx2vlx1_f32_f32 ASIG;
 
-static float det_val(int64_t idx, float scale) {
-  int64_t v = ((idx * 1315423911LL + 2654435761LL) >> 8) & 0xFF;
-  return ((float)v / 128.0f - 1.0f) * scale;
+static const struct {
+  const char *name;
+  mma_fn fn;
+  int rm, relu;
+  acc_fn acc;
+} kVariants[] = {
+    {"packed", iree_uk_mma_grid_arm_sme2_fmopa_2vlx2vlx1_f32_f32, 0, 0},
+    {"packed+relu", iree_uk_mma_grid_relu_arm_sme2_fmopa_2vlx2vlx1_f32_f32, 0, 1},
+    {"rowmajor", iree_uk_mma_grid_rm_arm_sme2_fmopa_2vlx2vlx1_f32_f32, 1, 0},
+    {"rowmajor+relu", iree_uk_mma_grid_rm_relu_arm_sme2_fmopa_2vlx2vlx1_f32_f32,
+     1, 1},
+    {"acc", 0, 0, 0, iree_uk_mma_grid_acc_arm_sme2_fmopa_2vlx2vlx1_f32_f32},
+    {"acc+relu", 0, 0, 1,
+     iree_uk_mma_grid_acc_relu_arm_sme2_fmopa_2vlx2vlx1_f32_f32},
+};
+
+enum { T = 32, TE = T * T };
+
+static float val(int64_t i) { return (float)((i * 37 + 11) % 23 - 11) * 0.125f; }
+
+static float *alloc_f(int64_t n, float fill) {
+  float *p = aligned_alloc(64, ((n * 4 + 63) / 64) * 64 + 64);
+  for (int64_t i = 0; i < n; ++i) p[i] = fill;
+  return p;
 }
 
-static void ref_mma(const float *lhs, const float *rhs, const float *cinit,
-                    int64_t cinit_stride0, float *c, int64_t c_stride0,
-                    int32_t k, int32_t m_tiles, int32_t n_tiles, int64_t c_rows,
-                    int64_t c_cols) {
-  for (int32_t mt = 0; mt < m_tiles; ++mt) {
-    for (int32_t nt = 0; nt < n_tiles; ++nt) {
-      const float *a = lhs + (int64_t)mt * k * kTile;
-      const float *b = rhs + (int64_t)nt * k * kTile;
-      for (int r = 0; r < kTile; ++r) {
-        int64_t row = (int64_t)mt * kTile + r;
-        if (row >= c_rows) break;
-        for (int col = 0; col < kTile; ++col) {
-          int64_t cc = (int64_t)nt * kTile + col;
-          if (cc >= c_cols) break;
-          float sum = cinit[row * cinit_stride0 + cc];
-          for (int32_t kk = 0; kk < k; ++kk) {
-            sum += a[kk * kTile + r] * b[kk * kTile + col];
-          }
-          c[row * c_stride0 + cc] = sum;
-        }
-      }
+static int64_t at(int rm, int64_t ld, int64_t r, int64_t c) {
+  return rm ? r * ld + c : (r / T) * ld + (c / T) * TE + (r % T) * T + c % T;
+}
+
+static int run_case(int v, int64_t k, int64_t rows, int64_t cols, int accum) {
+  const int rm = kVariants[v].rm, relu = kVariants[v].relu;
+  const int64_t mt = (rows + T - 1) / T, nt = (cols + T - 1) / T;
+  if (!rm) rows = mt * T, cols = nt * T;
+  const int64_t off = 3, ls = k * T + 32, rs = k * T + 64;
+  const int64_t ld = rm ? cols + 8 : (nt + 1) * TE;
+  const int64_t n = off + (rm ? rows : mt) * ld + 16;
+  const float canary = 777.0f;
+  float *a = alloc_f(off + mt * ls, 0), *b = alloc_f(off + nt * rs, 0);
+  float *c = alloc_f(n, canary), *ref = alloc_f(n, canary);
+  for (int64_t i = off; i < off + mt * ls; ++i) a[i] = val(i);
+  for (int64_t i = off; i < off + nt * rs; ++i) b[i] = val(i * 3 + 1);
+  for (int64_t r = 0; r < rows; ++r)
+    for (int64_t q = 0; q < cols; ++q) {
+      int64_t idx = off + at(rm, ld, r, q);
+      c[idx] = val(idx * 7 + 5) * 4;
+      float s = accum ? c[idx] : 0.0f;
+      for (int64_t kk = 0; kk < k; ++kk)
+        s += a[off + (r / T) * ls + kk * T + r % T] *
+             b[off + (q / T) * rs + kk * T + q % T];
+      ref[idx] = relu && s < 0 ? 0.0f : s;
     }
+  if (kVariants[v].acc) {
+    float *init = alloc_f(n, 0);
+    memcpy(init, c, n * 4);
+    kVariants[v].acc(a, off, ls, b, off, rs, init, off, ld, c, off, ld, mt, nt,
+                     k);
+    free(init);
+  } else {
+    kVariants[v].fn(a, off, ls, b, off, rs, c, off, ld, rm ? rows : mt,
+                    rm ? cols : nt, k, accum);
   }
+  float err = 0;
+  for (int64_t i = 0; i < n; ++i) {
+    float e = fabsf(c[i] - ref[i]);
+    if (!(e <= err)) err = e;
+  }
+  int bad = !(err <= 1e-4f);
+  printf("%s %-13s k=%lld %lldx%lld accum=%d max_abs=%.1e\n",
+         bad ? "FAIL" : "PASS", kVariants[v].name, (long long)k,
+         (long long)rows, (long long)cols, accum, err);
+  free(a), free(b), free(c), free(ref);
+  return bad;
 }
 
-static int run_case(int32_t k, int32_t m_tiles, int32_t n_tiles, int64_t c_rows,
-                    int64_t c_cols, int64_t lhs_off, int64_t rhs_off,
-                    int64_t cinit_off, int64_t c_off, int nonzero_acc) {
-  const int64_t lhs_elems = (int64_t)m_tiles * k * kTile;
-  const int64_t rhs_elems = (int64_t)n_tiles * k * kTile;
-  const int64_t cinit_stride0 = c_cols + 4;
-  const int64_t cinit_elems = c_rows * cinit_stride0;
-  const int64_t c_stride0 = c_cols + 8;
-  const int64_t c_elems = c_rows * c_stride0;
-  (void)c_cols;
-  const int64_t guard = 17;
-
-  float *lhs = (float *)calloc((size_t)(lhs_off + lhs_elems + guard), sizeof(float));
-  float *rhs = (float *)calloc((size_t)(rhs_off + rhs_elems + guard), sizeof(float));
-  float *cinit =
-      (float *)calloc((size_t)(cinit_off + cinit_elems + guard), sizeof(float));
-  float *c = (float *)calloc((size_t)(c_off + c_elems + guard), sizeof(float));
-  float *ref = (float *)calloc((size_t)c_elems, sizeof(float));
-  if (!lhs || !rhs || !cinit || !c || !ref) {
-    fprintf(stderr, "OOM\n");
-    return 1;
-  }
-
-  const float kCanary = 1234.5f;
-  for (int64_t i = 0; i < c_off; ++i) c[i] = kCanary;
-  for (int64_t i = 0; i < guard; ++i) c[c_off + c_elems + i] = kCanary;
-
-  for (int64_t i = 0; i < lhs_elems; ++i) lhs[lhs_off + i] = det_val(i + 1, 0.5f);
-  for (int64_t i = 0; i < rhs_elems; ++i) rhs[rhs_off + i] = det_val(i + 10007, 0.5f);
-  for (int64_t row = 0; row < c_rows; ++row) {
-    for (int64_t col = 0; col < c_cols; ++col) {
-      int64_t i = row * cinit_stride0 + col;
-      cinit[cinit_off + i] = nonzero_acc ? det_val(i + 50021, 1.0f) : 0.0f;
-    }
-  }
-
-  int32_t flags = nonzero_acc ? 0 : 1;
-  iree_uk_mma_arm_sme2_fmopa_2vlx2vlx1_f32_f32(
-      lhs, lhs_off, rhs, rhs_off, cinit, cinit_off, cinit_stride0, c, c_off,
-      c_stride0, k, m_tiles, n_tiles, flags, c_rows, c_cols);
-  ref_mma(lhs + lhs_off, rhs + rhs_off, cinit + cinit_off, cinit_stride0,
-          ref, c_stride0, k, m_tiles, n_tiles, c_rows, c_cols);
-
-  int failed = 0;
-  for (int64_t i = 0; i < c_off; ++i) {
-    if (c[i] != kCanary) {
-      fprintf(stderr, "FAIL pre-guard corrupted\n");
-      failed = 1;
-      break;
-    }
-  }
-  float max_abs = 0.0f;
-  for (int64_t i = 0; i < c_elems; ++i) {
-    float err = fabsf(c[c_off + i] - ref[i]);
-    if (err > max_abs) max_abs = err;
-  }
-  for (int64_t i = 0; i < guard; ++i) {
-    if (c[c_off + c_elems + i] != kCanary) {
-      fprintf(stderr, "FAIL post-guard corrupted\n");
-      failed = 1;
-      break;
-    }
-  }
-  printf("%s k=%d tiles=%dx%d C=%lldx%lld offs=%lld max_abs=%.3e\n",
-         (failed || max_abs > 1e-4f) ? "FAIL" : "PASS", k, m_tiles, n_tiles,
-         (long long)c_rows, (long long)c_cols, (long long)c_off, max_abs);
-  free(lhs);
-  free(rhs);
-  free(cinit);
-  free(c);
-  free(ref);
-  return failed || max_abs > 1e-4f;
+static int cmp(const void *x, const void *y) {
+  double d = *(const double *)x - *(const double *)y;
+  return (d > 0) - (d < 0);
 }
 
-static double now_sec(void) {
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
-}
-
-static int cmp_double(const void *a, const void *b) {
-  double da = *(const double *)a;
-  double db = *(const double *)b;
-  return (da > db) - (da < db);
-}
-
-static void run_bench(int32_t M, int32_t N, int32_t K) {
-  int32_t m_tiles = M / kTile;
-  int32_t n_tiles = N / kTile;
-  size_t lhs_size = (size_t)m_tiles * K * kTile;
-  size_t rhs_size = (size_t)n_tiles * K * kTile;
-  size_t cinit_size = (size_t)M * N;
-  size_t c_size = (size_t)M * N;
-  float *lhs = (float *)aligned_alloc(64, ((lhs_size * sizeof(float) + 63) / 64) * 64);
-  float *rhs = (float *)aligned_alloc(64, ((rhs_size * sizeof(float) + 63) / 64) * 64);
-  float *cinit =
-      (float *)aligned_alloc(64, ((cinit_size * sizeof(float) + 63) / 64) * 64);
-  float *c = (float *)aligned_alloc(64, ((c_size * sizeof(float) + 63) / 64) * 64);
-  for (size_t i = 0; i < lhs_size; ++i) lhs[i] = det_val((int64_t)i, 0.25f);
-  for (size_t i = 0; i < rhs_size; ++i) rhs[i] = det_val((int64_t)i + 31, 0.25f);
-  memset(cinit, 0, cinit_size * sizeof(float));
-
-  const int warmup = 5;
-  const int samples = 25;
-  double times[25];
-  int64_t cinit_stride0 = N;
-  for (int it = 0; it < warmup + samples; ++it) {
-    memset(c, 0, c_size * sizeof(float));
-    double t0 = now_sec();
-    iree_uk_mma_arm_sme2_fmopa_2vlx2vlx1_f32_f32(
-        lhs, 0, rhs, 0, cinit, 0, cinit_stride0, c, 0, N, K, m_tiles, n_tiles, 1,
-        M, N);
-    double t1 = now_sec();
-    if (it >= warmup) times[it - warmup] = t1 - t0;
+static void bench(int v, int64_t n) {
+  int64_t t = n / T;
+  float *a = alloc_f(n * n, 0.01f), *b = alloc_f(n * n, 0.02f),
+        *c = alloc_f(n * n, 0);
+  double s[15];
+  for (int i = -40; i < 15; ++i) {
+    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    kVariants[v].fn(a, 0, n * T, b, 0, n * T, c, 0, t * TE, t, t, n, 0);
+    double us = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) * 1e-3;
+    if (i >= 0) s[i] = us;
   }
-  qsort(times, samples, sizeof(double), cmp_double);
-  double med_s = times[samples / 2];
-  double gflops = (2.0 * (double)M * (double)N * (double)K) / (med_s * 1e9);
-  printf("BENCH %4dx%4dx%4d workgroup: median = %8.2f us  (%7.1f GFLOP/s)\n", M,
-         N, K, med_s * 1e6, gflops);
-  free(lhs);
-  free(rhs);
-  free(cinit);
-  free(c);
+  qsort(s, 15, sizeof(double), cmp);
+  printf("BENCH %-11s %lld^3 median %.1f us (%.1f GFLOP/s)\n",
+         kVariants[v].name, (long long)n, s[7], 2.0 * n * n * n / s[7] / 1e3);
+  free(a), free(b), free(c);
 }
 
 int main(void) {
   int fails = 0;
-  fails += run_case(1, 1, 1, 32, 32, 0, 0, 0, 0, 1);
-  fails += run_case(7, 1, 1, 32, 32, 0, 0, 0, 0, 1);
-  fails += run_case(16, 2, 3, 64, 96, 5, 9, 3, 7, 1);
-  fails += run_case(8, 2, 2, 48, 40, 0, 0, 0, 0, 1);
-  fails += run_case(4, 1, 1, 32, 32, 0, 0, 0, 0, 0);
+  for (int v = 0; v < 6; ++v)
+    for (int accum = kVariants[v].acc ? 1 : 0; accum < 2; ++accum) {
+      fails += run_case(v, 0, 40, 70, accum);
+      fails += run_case(v, 1, 32, 32, accum);
+      fails += run_case(v, 7, 64, 96, accum);
+      fails += run_case(v, 33, 45, 50, accum);
+    }
   if (fails) {
     printf("%d cases failed\n", fails);
     return 1;
   }
   printf("All correctness tests PASSED.\n");
-  run_bench(256, 256, 256);
-  run_bench(512, 512, 512);
-  run_bench(1024, 1024, 1024);
+  bench(0, 512);
+  bench(0, 1024);
+  bench(1, 1024);
   return 0;
 }

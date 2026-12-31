@@ -45,13 +45,17 @@ zest-iree/
 │   └── zest/
 │       ├── iree_uk_pack_lhs_arm_sme2_p2vlx1_f32.zig
 │       ├── iree_uk_pack_rhs_arm_sme2_p2vlx1_f32.zig
-│       ├── iree_uk_mma_arm_sme2_fmopa_2vlx2vlx1_f32_f32.zig
+│       ├── iree_uk_pack_c_arm_sme2_2vlx2vl_f32.zig
+│       ├── iree_uk_unpack_arm_sme2_2vlx2vl_f32.zig
+│       ├── iree_uk_mma_grid*_arm_sme2_fmopa_2vlx2vlx1_f32_f32.zig
+│       ├── sme2_grid_mma.zig            # MMA grid kernel 的公共实现
 │       ├── pack_sme_f32.zig             # custom dispatch / native 路径的 pack
 │       ├── gemm_sme_packed_f32.zig      # custom dispatch / native 路径的 GEMM
 │       └── iree_zest_shim.c
 ├── tests/
 │   ├── test_iree_uk_pack_sme2.c
-│   └── test_iree_uk_mma_sme2.c
+│   ├── test_iree_uk_mma_sme2.c
+│   └── test_sme2_e2e.py                 # 端到端算子组合校验
 ├── scripts/
 │   ├── compile.sh                       # 通用 MLIR -> VMFB，不打开 SME2 ukernel
 │   ├── compile_zest.sh                  # custom dispatch 路径
@@ -74,15 +78,19 @@ C = A * B + C_init
 
 ### SME2 ukernel
 
-`zestc` 编译下面三个 IREE 专用 kernel，产物文件名必须和 IREE 嵌入表一致：
+`zestc` 把下面每个 IREE 专用 kernel 编译成同名的 `.aarch64_sme2.bc`，文件名必须和 IREE 嵌入表一致：
 
-| Zest 源文件 | 嵌入 IREE 的 bitcode | 作用 |
-|---|---|---|
-| `iree_uk_pack_lhs_arm_sme2_p2vlx1_f32.zig` | `iree_uk_pack_lhs_arm_sme2_p2vlx1_f32.aarch64_sme2.bc` | LHS pack，`MxK` -> `[ceil(M/32), K, 32, 1]` |
-| `iree_uk_pack_rhs_arm_sme2_p2vlx1_f32.zig` | `iree_uk_pack_rhs_arm_sme2_p2vlx1_f32.aarch64_sme2.bc` | RHS pack，`KxN` -> `[ceil(N/32), K, 32, 1]` |
-| `iree_uk_mma_arm_sme2_fmopa_2vlx2vlx1_f32_f32.zig` | `iree_uk_mma_arm_sme2_fmopa_2vlx2vlx1_f32_f32.aarch64_sme2.bc` | workgroup 级 MMA |
+| Kernel | 作用 |
+|---|---|
+| `iree_uk_pack_lhs_arm_sme2_p2vlx1_f32` | LHS pack，`MxK` -> `[ceil(M/32), K, 32, 1]` |
+| `iree_uk_pack_rhs_arm_sme2_p2vlx1_f32` | RHS pack，`KxN` -> `[ceil(N/32), K, 32, 1]` |
+| `iree_uk_pack_c_arm_sme2_2vlx2vl_f32` | C pack，`MxN` -> `[ceil(M/32), ceil(N/32), 32, 32]` |
+| `iree_uk_unpack_arm_sme2_2vlx2vl_f32` | C unpack |
+| `iree_uk_mma_grid[_acc\|_rm][_relu]_arm_sme2_fmopa_2vlx2vlx1_f32_f32` | 多 tile MMA，共 6 个变体 |
 
-MMA ukernel 一次处理一个 workgroup 的 `m_tiles x n_tiles` 网格。它读取 packed `C_init`，再按 `C` 的行 stride 和有效 `(c_rows, c_cols)` 把结果直接写回 row-major `C`。边缘不满 32 的 tile 用谓词裁剪。SVL = 512 bit 时，内层 tile 是 `32 x 32 x 1`。
+MMA ukernel 一次处理 IREE 指定的 `m_tiles x n_tiles` 个 tile，默认 2x2。结果直接作为 dispatch 输出且初值为 0 时直接写 row-major `C`；否则输出保持 packed 布局，再由独立的 unpack kernel 写回。`_acc` 从单独的只读输入读取累加初值，`_relu` 融合 ReLU，`_rm` 直接写 row-major `C`。SVL = 512 bit 时，内层 tile 是 `32 x 32 x 1`。
+
+`--iree-llvmcpu-enable-llvm-ukernels=inner_tiled` 默认启用 pack、unpack、ReLU 融合和直写路径。追加 `no_pack`、`no_unpack`、`no_epilogue`、`no_row_major` 可分别关闭。每个 workgroup 默认处理 2x2 个 tile。设计见 `docs/iree_sme2_arch_bottleneck_and_solutions.md` 第 9 章。
 
 ## 依赖
 
@@ -102,22 +110,14 @@ Compiler 和 Runtime 应来自同一次 fork 构建。本仓库不编译 IREE �
 
 ### zestc
 
-`kernels/zest/` 里的 kernel 由 `zestc` 编译，不走普通 C/Zig 编译器。`zestc` 来自 Zest 工程，尚未开源。
+`kernels/zest/` 里的 kernel 由 `zestc` 编译，不走普通 C/Zig 编译器。构建默认使用仓库自带的发行树 `zestc-dist/macOS-arm64`，不需要 Zest 源码：
 
-当前 `zestc` 还没有作为独立发行包上传。本机需要先有一份编译好的 `zestc`。CMake 默认查找：
+- `bin/zestc`
+- `share/zest/lib`
+- `share/zest/runtime/aarch64/sme_abi.S`
+- `include/zest.h`（custom dispatch / native 路径）
 
-```text
-ZEST_ROOT = $HOME/myproject/Zig/zig-sme-dsl
-ZESTC     = ${ZEST_ROOT}/zig-out/bin/zestc
-```
-
-`zestc` 还依赖同一棵 Zest 树里的：
-
-- `${ZEST_ROOT}/lib`
-- `${ZEST_ROOT}/src/runtime/aarch64/sme_abi.S`
-- `${ZEST_ROOT}/zig-out/include/zest.h`（custom dispatch / native 路径）
-
-后续会把 `zestc` 单独发布。在那之前，请用 `-DZEST_ROOT=` 和 `-DZESTC=` 指向本机已构建的 Zest。
+编译器、标准库、头文件和 SME 运行时都取自同一个前缀。需要换用其他发行树时，设置 `-DZESTC_DIST_DIR=<prefix>`。发行树的布局和更新方法见 `zestc-dist/README.md`。
 
 ### 其他依赖
 
@@ -135,8 +135,6 @@ llm-infra/
 ├── iree/            # flyfish30/iree
 └── iree-build/
 ```
-
-Zest 源码在 `$HOME/myproject/Zig/zig-sme-dsl`。路径不同时，改对应的 `-D` 参数。
 
 ### 1. 构建 IREE fork
 
@@ -158,7 +156,6 @@ cmake --install iree-build
 cd zest-iree
 cmake -S . -B build -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
-  -DZEST_ROOT="$HOME/myproject/Zig/zig-sme-dsl" \
   -DIREE_SOURCE_DIR="$PWD/../iree"
 cmake --build build -j
 ```
@@ -191,7 +188,13 @@ cmake --build ../iree-build --target iree-compile -j
 ./build/test_iree_uk_mma_sme2
 ```
 
-这两项不经过 IREE，用来确认 `zestc` 产物本身的 pack 布局、MMA 累加、row-major `C` 写回和边界。
+这两项不经过 IREE，用来确认 `zestc` 产物本身的 pack 布局、MMA 累加、ReLU 融合、unpack 和边界。
+
+端到端校验会把一组常见算子组合分别用默认路径和 SME2 路径编译并比较结果：
+
+```bash
+python3 tests/test_sme2_e2e.py
+```
 
 ### 4. 编译 SME2 GEMM 并校验
 
@@ -245,7 +248,7 @@ cmake --build ../iree-build --target iree-compile -j
   -o build/gemm_sme2.vmfb
 ```
 
-期望在 executable dump 里看到 `iree_uk_pack_*_arm_sme2_*` 和 `iree_uk_mma_arm_sme2_fmopa_2vlx2vlx1_f32_f32`。MMA 结果应直接写 row-major `C`，GEMM dispatch 里不应再留下对应的 `linalg.unpack`。
+期望在 executable dump 里看到 `iree_uk_pack_*_arm_sme2_*`、和 `iree_uk_mma_grid*_arm_sme2_*`。走 packed 路径时还会有 `iree_uk_unpack_arm_sme2_2vlx2vl_f32`。
 
 ## 其他路径
 
@@ -305,8 +308,7 @@ VMFB_FILE="$PWD/build/gemm_linalg_matmul.vmfb" \
 
 | 选项 | 默认值 | 说明 |
 |---|---|---|
-| `ZEST_ROOT` | `$HOME/myproject/Zig/zig-sme-dsl` | Zest 源码根目录 |
-| `ZESTC` | `${ZEST_ROOT}/zig-out/bin/zestc` | `zestc` 可执行文件 |
+| `ZESTC_DIST_DIR` | `${CMAKE_CURRENT_SOURCE_DIR}/zestc-dist/macOS-arm64` | `zestc` 发行树前缀 |
 | `IREE_SOURCE_DIR` | `${CMAKE_SOURCE_DIR}/../iree` | 接收 bitcode 的 IREE fork 源码树 |
 | `IREE_RUNTIME_ROOT` | `/usr/local` | Runtime 前缀；当前 `find_package(IREERuntime)` 仍固定查找 `/usr/local/lib/cmake/IREE` |
 | `IREE_RUNTIME_CMAKE_DIR` | `/usr/local/cmake` | 写入 `CMAKE_PREFIX_PATH` 的辅助目录 |
@@ -317,7 +319,7 @@ VMFB_FILE="$PWD/build/gemm_linalg_matmul.vmfb" \
 
 ### 找不到 `zestc`
 
-确认 `zestc` 已构建，并且 CMake 缓存里的 `ZESTC` 指向该文件。当前还没有公开的 `zestc` 发行包，需要使用本机 Zest 工程生成的编译器。
+确认 `${ZESTC_DIST_DIR}/bin/zestc` 存在，并且同目录下的 `include`、`share` 符号链接有效。
 
 ### `iree-compile` 没有调用 SME2 ukernel
 

@@ -142,8 +142,53 @@ static int run_rhs(int64_t k, int64_t n, int64_t stride, int64_t src_off,
   return rc;
 }
 
+extern void iree_uk_pack_c_arm_sme2_2vlx2vl_f32(const void *, int64_t, int64_t,
+                                                void *, int64_t, int64_t,
+                                                int64_t, int64_t);
+extern void iree_uk_unpack_arm_sme2_2vlx2vl_f32(const void *, int64_t, int64_t,
+                                                void *, int64_t, int64_t,
+                                                int64_t, int64_t);
+
+// Round trip through pack C and unpack with padded strides on both sides.
+static int run_tiles(int64_t rows, int64_t cols) {
+  const int64_t off = 5, ld = cols + 7;
+  const int64_t mt = ceil_div(rows, kTile), nt = ceil_div(cols, kTile);
+  const int64_t te = kTile * kTile, ps = (nt + 1) * te;
+  const int64_t fn = off + rows * ld + 8, pn = off + mt * ps + 8;
+  const float canary = -1234.0f;
+  float *src = malloc(fn * 4), *pk = malloc(pn * 4), *out = malloc(fn * 4);
+  for (int64_t i = 0; i < fn; ++i) src[i] = out[i] = canary;
+  for (int64_t i = 0; i < pn; ++i) pk[i] = canary;
+  for (int64_t r = 0; r < rows; ++r)
+    for (int64_t c = 0; c < cols; ++c) src[off + r * ld + c] = src_val(r, c);
+  iree_uk_pack_c_arm_sme2_2vlx2vl_f32(src, off, ld, pk, off, ps, rows, cols);
+  iree_uk_unpack_arm_sme2_2vlx2vl_f32(pk, off, ps, out, off, ld, rows, cols);
+  int bad = 0;
+  for (int64_t i = 0; i < pn; ++i) {
+    float want = canary;
+    int64_t j = i - off;
+    if (j >= 0 && j < mt * ps && j % ps < nt * te) {
+      int64_t r = (j / ps) * kTile + (j % te) / kTile;
+      int64_t c = ((j % ps) / te) * kTile + j % kTile;
+      want = (r < rows && c < cols) ? src_val(r, c) : 0.0f;
+    }
+    bad |= pk[i] != want;
+  }
+  bad |= memcmp(src, out, fn * 4) != 0;
+  printf("%s pack_c/unpack %lldx%lld\n", bad ? "FAIL" : "PASS",
+         (long long)rows, (long long)cols);
+  free(src);
+  free(pk);
+  free(out);
+  return bad;
+}
+
 int main(void) {
   int fails = 0;
+  fails += run_tiles(32, 32);
+  fails += run_tiles(64, 96);
+  fails += run_tiles(70, 50);
+  fails += run_tiles(5, 3);
   fails += run_lhs(32, 16, 16, 0, 0);
   fails += run_lhs(48, 20, 20, 0, 0);
   fails += run_lhs(48, 20, 24, 3, 5);

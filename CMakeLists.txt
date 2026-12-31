@@ -58,9 +58,18 @@ add_executable(gemm_cli src/main.cpp)
 # Host-native Zest objects let --device native call the SME2 kernels without
 # the IREE VM/HAL invoke path.
 if(APPLE)
-  set(ZEST_ROOT "$ENV{HOME}/myproject/Zig/zig-sme-dsl" CACHE PATH
-      "Zest / zig-sme-dsl source root")
-  set(ZESTC "${ZEST_ROOT}/zig-out/bin/zestc" CACHE FILEPATH "zestc compiler")
+  # Compiler, standard library, headers and SME runtime all come from one
+  # zestc distribution. Drop the legacy cache entries that pointed at a Zest
+  # source checkout.
+  unset(ZEST_ROOT CACHE)
+  unset(ZESTC CACHE)
+  set(ZESTC_DIST_DIR "${CMAKE_CURRENT_SOURCE_DIR}/zestc-dist/macOS-arm64"
+      CACHE PATH "zestc distribution prefix (bin/, include/, share/)")
+  set(ZESTC "${ZESTC_DIST_DIR}/bin/zestc")
+  set(ZEST_LIB_DIR "${ZESTC_DIST_DIR}/share/zest/lib")
+  set(ZEST_INCLUDE_DIR "${ZESTC_DIST_DIR}/include")
+  set(ZEST_SME_ABI_SRC "${ZESTC_DIST_DIR}/share/zest/runtime/aarch64/sme_abi.S")
+  file(GLOB_RECURSE ZEST_LIB_SOURCES CONFIGURE_DEPENDS "${ZEST_LIB_DIR}/*.zig")
   if(EXISTS "${ZESTC}")
     set(ZEST_HOST_DIR "${CMAKE_BINARY_DIR}/zest_host")
     file(MAKE_DIRECTORY "${ZEST_HOST_DIR}")
@@ -74,37 +83,37 @@ if(APPLE)
       OUTPUT "${ZEST_HOST_PACK_O}" "${ZEST_HOST_PACK_H}"
       COMMAND "${ZESTC}" compile --mode=ezig
               --target aarch64-macos --cpu apple-m4 --features +sme2,+reserve-x18
-              --lib-dir "${ZEST_ROOT}/lib" -O3 --no-emit-api --emit-c-header
+              --lib-dir "${ZEST_LIB_DIR}" -O3 --no-emit-api --emit-c-header
               -o "${ZEST_HOST_PACK_O}"
               "${CMAKE_SOURCE_DIR}/kernels/zest/pack_sme_f32.zig"
-      DEPENDS "${CMAKE_SOURCE_DIR}/kernels/zest/pack_sme_f32.zig" "${ZESTC}"
+      DEPENDS "${CMAKE_SOURCE_DIR}/kernels/zest/pack_sme_f32.zig" "${ZESTC}" ${ZEST_LIB_SOURCES}
       VERBATIM)
     add_custom_command(
       OUTPUT "${ZEST_HOST_GEMM_O}" "${ZEST_HOST_GEMM_H}"
       COMMAND "${ZESTC}" compile --mode=ezig
               --target aarch64-macos --cpu apple-m4 --features +sme2,+reserve-x18
-              --lib-dir "${ZEST_ROOT}/lib" -O3 --no-emit-api --emit-c-header
+              --lib-dir "${ZEST_LIB_DIR}" -O3 --no-emit-api --emit-c-header
               -o "${ZEST_HOST_GEMM_O}"
               "${CMAKE_SOURCE_DIR}/kernels/zest/gemm_sme_packed_f32.zig"
-      DEPENDS "${CMAKE_SOURCE_DIR}/kernels/zest/gemm_sme_packed_f32.zig" "${ZESTC}"
+      DEPENDS "${CMAKE_SOURCE_DIR}/kernels/zest/gemm_sme_packed_f32.zig" "${ZESTC}" ${ZEST_LIB_SOURCES}
       VERBATIM)
     add_custom_command(
       OUTPUT "${ZEST_HOST_SHIM_O}"
       COMMAND /usr/bin/clang -O3 -mcpu=apple-m4 -ffixed-x18
               -I "${ZEST_HOST_DIR}"
-              -I "${ZEST_ROOT}/zig-out/include"
+              -I "${ZEST_INCLUDE_DIR}"
               -c "${CMAKE_SOURCE_DIR}/kernels/zest/iree_zest_shim.c"
               -o "${ZEST_HOST_SHIM_O}"
       DEPENDS "${CMAKE_SOURCE_DIR}/kernels/zest/iree_zest_shim.c"
               "${ZEST_HOST_PACK_H}"
               "${ZEST_HOST_GEMM_H}"
-              "${ZEST_ROOT}/zig-out/include/zest.h"
+              "${ZEST_INCLUDE_DIR}/zest.h"
       VERBATIM)
     add_custom_command(
       OUTPUT "${ZEST_HOST_ABI_O}"
-      COMMAND /usr/bin/clang -c "${ZEST_ROOT}/src/runtime/aarch64/sme_abi.S"
+      COMMAND /usr/bin/clang -c "${ZEST_SME_ABI_SRC}"
               -o "${ZEST_HOST_ABI_O}"
-      DEPENDS "${ZEST_ROOT}/src/runtime/aarch64/sme_abi.S"
+      DEPENDS "${ZEST_SME_ABI_SRC}"
       VERBATIM)
     target_sources(gemm_cli PRIVATE
       "${ZEST_HOST_PACK_O}"
@@ -116,136 +125,79 @@ if(APPLE)
 
     # Standalone C tests + IREE bitcode artifacts for Zest SME2 ukernels.
     set(ZEST_IREE_KERNEL_DIR "${CMAKE_SOURCE_DIR}/kernels/zest")
-    set(ZEST_IREE_UK_SRC "${ZEST_IREE_KERNEL_DIR}/iree_uk_mma_arm_sme2_fmopa_2vlx2vlx1_f32_f32.zig")
-    set(ZEST_IREE_PACK_LHS_SRC "${ZEST_IREE_KERNEL_DIR}/iree_uk_pack_lhs_arm_sme2_p2vlx1_f32.zig")
-    set(ZEST_IREE_PACK_RHS_SRC "${ZEST_IREE_KERNEL_DIR}/iree_uk_pack_rhs_arm_sme2_p2vlx1_f32.zig")
     set(IREE_SOURCE_DIR "${CMAKE_SOURCE_DIR}/../iree" CACHE PATH
         "IREE source tree that embeds the Zest SME2 ukernel bitcode")
     set(IREE_UKERNEL_DIR
         "${IREE_SOURCE_DIR}/compiler/plugins/target/LLVMCPU/builtins/ukernel")
-    if(EXISTS "${ZEST_IREE_UK_SRC}")
-      set(ZEST_IREE_DIR "${CMAKE_BINARY_DIR}/zest_iree")
-      file(MAKE_DIRECTORY "${ZEST_IREE_DIR}")
-      set(ZEST_IREE_UK_HOST_O "${ZEST_IREE_DIR}/iree_uk_mma_arm_sme2_fmopa_2vlx2vlx1_f32_f32.o")
-      set(ZEST_IREE_UK_ELF_O "${ZEST_IREE_DIR}/iree_uk_mma_arm_sme2_fmopa_2vlx2vlx1_f32_f32.elf.o")
-      set(ZEST_IREE_UK_BC "${ZEST_IREE_DIR}/iree_uk_mma_arm_sme2_fmopa_2vlx2vlx1_f32_f32.aarch64_sme2.bc")
-      set(ZEST_IREE_PACK_LHS_O "${ZEST_IREE_DIR}/iree_uk_pack_lhs_arm_sme2_p2vlx1_f32.o")
-      set(ZEST_IREE_PACK_RHS_O "${ZEST_IREE_DIR}/iree_uk_pack_rhs_arm_sme2_p2vlx1_f32.o")
-      set(ZEST_IREE_PACK_LHS_BC "${ZEST_IREE_DIR}/iree_uk_pack_lhs_arm_sme2_p2vlx1_f32.aarch64_sme2.bc")
-      set(ZEST_IREE_PACK_RHS_BC "${ZEST_IREE_DIR}/iree_uk_pack_rhs_arm_sme2_p2vlx1_f32.aarch64_sme2.bc")
-      add_custom_command(
-        OUTPUT "${ZEST_IREE_UK_HOST_O}"
-        COMMAND "${ZESTC}" compile --mode=ezig
-                --target aarch64-macos --cpu apple-m4 --features +sme2,+reserve-x18
-                --lib-dir "${ZEST_ROOT}/lib" -O3 --no-emit-api
-                -o "${ZEST_IREE_UK_HOST_O}"
-                "${ZEST_IREE_UK_SRC}"
-        DEPENDS "${ZEST_IREE_UK_SRC}" "${ZESTC}"
-        VERBATIM)
-      add_custom_command(
-        OUTPUT "${ZEST_IREE_UK_ELF_O}" "${ZEST_IREE_UK_BC}"
-        COMMAND "${ZESTC}" compile --mode=ezig
-                --target aarch64-unknown-unknown-eabi-elf --features +sme2,+reserve-x18
-                --lib-dir "${ZEST_ROOT}/lib" -O3 --no-emit-api
-                --emit-bc=${ZEST_IREE_UK_BC}
-                -o "${ZEST_IREE_UK_ELF_O}"
-                "${ZEST_IREE_UK_SRC}"
-        DEPENDS "${ZEST_IREE_UK_SRC}" "${ZESTC}"
-        VERBATIM)
-      add_custom_command(
-        OUTPUT "${ZEST_IREE_PACK_LHS_O}"
-        COMMAND "${ZESTC}" compile --mode=ezig
-                --target aarch64-macos --cpu apple-m4 --features +sme2,+reserve-x18
-                --lib-dir "${ZEST_ROOT}/lib" -O3 --no-emit-api
-                -o "${ZEST_IREE_PACK_LHS_O}"
-                "${ZEST_IREE_PACK_LHS_SRC}"
-        DEPENDS "${ZEST_IREE_PACK_LHS_SRC}" "${ZESTC}"
-        VERBATIM)
-      add_custom_command(
-        OUTPUT "${ZEST_IREE_PACK_RHS_O}"
-        COMMAND "${ZESTC}" compile --mode=ezig
-                --target aarch64-macos --cpu apple-m4 --features +sme2,+reserve-x18
-                --lib-dir "${ZEST_ROOT}/lib" -O3 --no-emit-api
-                -o "${ZEST_IREE_PACK_RHS_O}"
-                "${ZEST_IREE_PACK_RHS_SRC}"
-        DEPENDS "${ZEST_IREE_PACK_RHS_SRC}" "${ZESTC}"
-        VERBATIM)
-      add_custom_command(
-        OUTPUT "${ZEST_IREE_PACK_LHS_BC}"
-        COMMAND "${ZESTC}" compile --mode=ezig
-                --target aarch64-unknown-unknown-eabi-elf --features +sme2,+reserve-x18
-                --lib-dir "${ZEST_ROOT}/lib" -O3 --no-emit-api
-                --emit-bc=${ZEST_IREE_PACK_LHS_BC}
-                -o "${ZEST_IREE_DIR}/iree_uk_pack_lhs_arm_sme2_p2vlx1_f32.elf.o"
-                "${ZEST_IREE_PACK_LHS_SRC}"
-        DEPENDS "${ZEST_IREE_PACK_LHS_SRC}" "${ZESTC}"
-        VERBATIM)
-      add_custom_command(
-        OUTPUT "${ZEST_IREE_PACK_RHS_BC}"
-        COMMAND "${ZESTC}" compile --mode=ezig
-                --target aarch64-unknown-unknown-eabi-elf --features +sme2,+reserve-x18
-                --lib-dir "${ZEST_ROOT}/lib" -O3 --no-emit-api
-                --emit-bc=${ZEST_IREE_PACK_RHS_BC}
-                -o "${ZEST_IREE_DIR}/iree_uk_pack_rhs_arm_sme2_p2vlx1_f32.elf.o"
-                "${ZEST_IREE_PACK_RHS_SRC}"
-        DEPENDS "${ZEST_IREE_PACK_RHS_SRC}" "${ZESTC}"
-        VERBATIM)
-      set(ZEST_IREE_UK_BC_NAME
-          "iree_uk_mma_arm_sme2_fmopa_2vlx2vlx1_f32_f32.aarch64_sme2.bc")
-      set(ZEST_IREE_PACK_LHS_BC_NAME
-          "iree_uk_pack_lhs_arm_sme2_p2vlx1_f32.aarch64_sme2.bc")
-      set(ZEST_IREE_PACK_RHS_BC_NAME
-          "iree_uk_pack_rhs_arm_sme2_p2vlx1_f32.aarch64_sme2.bc")
-      set(IREE_UK_MMA_BC "${IREE_UKERNEL_DIR}/${ZEST_IREE_UK_BC_NAME}")
-      set(IREE_UK_PACK_LHS_BC "${IREE_UKERNEL_DIR}/${ZEST_IREE_PACK_LHS_BC_NAME}")
-      set(IREE_UK_PACK_RHS_BC "${IREE_UKERNEL_DIR}/${ZEST_IREE_PACK_RHS_BC_NAME}")
-      if(EXISTS "${IREE_UKERNEL_DIR}")
+    set(ZEST_IREE_MMA_KERNELS
+      iree_uk_mma_grid_arm_sme2_fmopa_2vlx2vlx1_f32_f32
+      iree_uk_mma_grid_relu_arm_sme2_fmopa_2vlx2vlx1_f32_f32
+      iree_uk_mma_grid_acc_arm_sme2_fmopa_2vlx2vlx1_f32_f32
+      iree_uk_mma_grid_acc_relu_arm_sme2_fmopa_2vlx2vlx1_f32_f32
+      iree_uk_mma_grid_rm_arm_sme2_fmopa_2vlx2vlx1_f32_f32
+      iree_uk_mma_grid_rm_relu_arm_sme2_fmopa_2vlx2vlx1_f32_f32)
+    set(ZEST_IREE_PACK_KERNELS
+      iree_uk_pack_lhs_arm_sme2_p2vlx1_f32
+      iree_uk_pack_rhs_arm_sme2_p2vlx1_f32
+      iree_uk_pack_c_arm_sme2_2vlx2vl_f32
+      iree_uk_unpack_arm_sme2_2vlx2vl_f32)
+    set(ZEST_IREE_DIR "${CMAKE_BINARY_DIR}/zest_iree")
+    file(MAKE_DIRECTORY "${ZEST_IREE_DIR}")
+    set(ZEST_IREE_BC_OUTPUTS)
+    foreach(group MMA PACK)
+      set(ZEST_IREE_${group}_OBJS)
+      foreach(k ${ZEST_IREE_${group}_KERNELS})
+        set(src "${ZEST_IREE_KERNEL_DIR}/${k}.zig")
+        set(deps "${src}" "${ZESTC}" ${ZEST_LIB_SOURCES}
+                 "${ZEST_IREE_KERNEL_DIR}/sme2_grid_mma.zig")
+        set(obj "${ZEST_IREE_DIR}/${k}.o")
+        set(bc "${ZEST_IREE_DIR}/${k}.aarch64_sme2.bc")
         add_custom_command(
-          OUTPUT "${IREE_UK_MMA_BC}"
-          COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-                  "${ZEST_IREE_UK_BC}" "${IREE_UK_MMA_BC}"
-          DEPENDS "${ZEST_IREE_UK_BC}"
-          COMMENT "Copying ${ZEST_IREE_UK_BC_NAME} into IREE"
+          OUTPUT "${obj}"
+          COMMAND "${ZESTC}" compile --mode=ezig
+                  --target aarch64-macos --cpu apple-m4 --features +sme2,+reserve-x18
+                  --lib-dir "${ZEST_LIB_DIR}" -O3 --no-emit-api
+                  -o "${obj}" "${src}"
+          DEPENDS ${deps}
           VERBATIM)
         add_custom_command(
-          OUTPUT "${IREE_UK_PACK_LHS_BC}"
-          COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-                  "${ZEST_IREE_PACK_LHS_BC}" "${IREE_UK_PACK_LHS_BC}"
-          DEPENDS "${ZEST_IREE_PACK_LHS_BC}"
-          COMMENT "Copying ${ZEST_IREE_PACK_LHS_BC_NAME} into IREE"
+          OUTPUT "${bc}"
+          COMMAND "${ZESTC}" compile --mode=ezig
+                  --target aarch64-unknown-unknown-eabi-elf --features +sme2,+reserve-x18
+                  --lib-dir "${ZEST_LIB_DIR}" -O3 --no-emit-api
+                  --emit-bc=${bc}
+                  -o "${ZEST_IREE_DIR}/${k}.elf.o" "${src}"
+          DEPENDS ${deps}
           VERBATIM)
-        add_custom_command(
-          OUTPUT "${IREE_UK_PACK_RHS_BC}"
-          COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-                  "${ZEST_IREE_PACK_RHS_BC}" "${IREE_UK_PACK_RHS_BC}"
-          DEPENDS "${ZEST_IREE_PACK_RHS_BC}"
-          COMMENT "Copying ${ZEST_IREE_PACK_RHS_BC_NAME} into IREE"
-          VERBATIM)
-        add_custom_target(zest_iree_ukernel_bc ALL DEPENDS
-          "${ZEST_IREE_UK_BC}" "${ZEST_IREE_PACK_LHS_BC}" "${ZEST_IREE_PACK_RHS_BC}"
-          "${IREE_UK_MMA_BC}" "${IREE_UK_PACK_LHS_BC}" "${IREE_UK_PACK_RHS_BC}")
-      else()
-        message(WARNING
-          "IREE ukernel directory not found at ${IREE_UKERNEL_DIR}; "
-          "SME2 bitcode will be generated locally but not copied into IREE. "
-          "Set -DIREE_SOURCE_DIR=/path/to/iree.")
-        add_custom_target(zest_iree_ukernel_bc ALL DEPENDS
-          "${ZEST_IREE_UK_BC}" "${ZEST_IREE_PACK_LHS_BC}" "${ZEST_IREE_PACK_RHS_BC}")
-      endif()
-      add_executable(test_iree_uk_mma_sme2
-        tests/test_iree_uk_mma_sme2.c
-        "${ZEST_IREE_UK_HOST_O}"
-        "${ZEST_HOST_ABI_O}")
-      target_compile_options(test_iree_uk_mma_sme2 PRIVATE -O3 -mcpu=apple-m4 -ffixed-x18)
-      target_link_libraries(test_iree_uk_mma_sme2 PRIVATE m)
-      add_executable(test_iree_uk_pack_sme2
-        tests/test_iree_uk_pack_sme2.c
-        "${ZEST_IREE_PACK_LHS_O}"
-        "${ZEST_IREE_PACK_RHS_O}"
-        "${ZEST_HOST_ABI_O}")
-      target_compile_options(test_iree_uk_pack_sme2 PRIVATE -O3 -mcpu=apple-m4 -ffixed-x18)
-      target_link_libraries(test_iree_uk_pack_sme2 PRIVATE m)
+        list(APPEND ZEST_IREE_${group}_OBJS "${obj}")
+        list(APPEND ZEST_IREE_BC_OUTPUTS "${bc}")
+        if(EXISTS "${IREE_UKERNEL_DIR}")
+          set(dst "${IREE_UKERNEL_DIR}/${k}.aarch64_sme2.bc")
+          add_custom_command(
+            OUTPUT "${dst}"
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${bc}" "${dst}"
+            DEPENDS "${bc}"
+            COMMENT "Copying ${k}.aarch64_sme2.bc into IREE"
+            VERBATIM)
+          list(APPEND ZEST_IREE_BC_OUTPUTS "${dst}")
+        endif()
+      endforeach()
+    endforeach()
+    if(NOT EXISTS "${IREE_UKERNEL_DIR}")
+      message(WARNING
+        "IREE ukernel directory not found at ${IREE_UKERNEL_DIR}; "
+        "SME2 bitcode will be generated locally but not copied into IREE. "
+        "Set -DIREE_SOURCE_DIR=/path/to/iree.")
     endif()
+    add_custom_target(zest_iree_ukernel_bc ALL DEPENDS ${ZEST_IREE_BC_OUTPUTS})
+    add_executable(test_iree_uk_mma_sme2
+      tests/test_iree_uk_mma_sme2.c ${ZEST_IREE_MMA_OBJS} "${ZEST_HOST_ABI_O}")
+    add_executable(test_iree_uk_pack_sme2
+      tests/test_iree_uk_pack_sme2.c ${ZEST_IREE_PACK_OBJS} "${ZEST_HOST_ABI_O}")
+    foreach(t test_iree_uk_mma_sme2 test_iree_uk_pack_sme2)
+      target_compile_options(${t} PRIVATE -O3 -mcpu=apple-m4 -ffixed-x18)
+      target_link_libraries(${t} PRIVATE m)
+    endforeach()
   else()
     message(WARNING "zestc not found at ${ZESTC}; --device native disabled")
   endif()
